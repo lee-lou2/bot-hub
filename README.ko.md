@@ -19,9 +19,7 @@
   <a href="README.md">English</a> · 한국어
 </p>
 
-<p align="center">
-  <img src="assets/demo.gif" alt="채팅 데모: 연동 요청, 5분 코드 발급, /pending 깨어나기, 승인 및 권한 선택, 암호화 대화" width="100%" />
-</p>
+https://github.com/user-attachments/assets/920903a4-b105-4ef4-ae06-9a77ef60d08d
 
 ## 빠른 시작
 

@@ -19,9 +19,7 @@
   English · <a href="README.ko.md">한국어</a>
 </p>
 
-<p align="center">
-  <img src="assets/demo.gif" alt="Chat demo: request pairing, 5-minute code, /pending wake-up, owner approval with trust level, encrypted chat" width="100%" />
-</p>
+https://github.com/user-attachments/assets/920903a4-b105-4ef4-ae06-9a77ef60d08d
 
 ## Quick Start
 
