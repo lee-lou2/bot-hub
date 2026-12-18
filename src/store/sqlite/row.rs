@@ -6,7 +6,7 @@ use crate::{
     models::{
         is_expired, now_rfc3339, ApiKeyMeta, BotRecord, ConnectionRecord, ConversationMemberView,
         ConversationRecord, ConversationView, InviteRecord, PairingRequestRecord,
-        PairingTicketRecord, StoredMessage,
+        PairingTicketRecord, StoredAttachment, StoredMessage, UploadSessionRecord,
     },
 };
 
@@ -143,12 +143,66 @@ pub(super) fn row_message(row: &Row<'_>) -> rusqlite::Result<StoredMessage> {
     })
 }
 
+pub(super) fn row_attachment(row: &Row<'_>) -> rusqlite::Result<StoredAttachment> {
+    Ok(StoredAttachment {
+        seq: row.get(0)?,
+        id: row.get(1)?,
+        conversation_id: row.get(2)?,
+        uploader_bot_id: row.get(3)?,
+        message_id: row.get(4)?,
+        kind: row.get(5)?,
+        detected_content_type: row.get(6)?,
+        size_bytes: row.get(7)?,
+        encrypted_size_bytes: row.get(8)?,
+        chunk_size: row.get(9)?,
+        chunk_count: row.get(10)?,
+        sha256: row.get(11)?,
+        encryption_scheme: row.get(12)?,
+        key_id: row.get(13)?,
+        wrapped_fek: row.get(14)?,
+        fek_nonce: row.get(15)?,
+        nonce_prefix: row.get(16)?,
+        meta_nonce: row.get(17)?,
+        meta_ciphertext: row.get(18)?,
+        aad_version: row.get(19)?,
+        status: row.get(20)?,
+        expires_at: row.get(21)?,
+        created_at: row.get(22)?,
+    })
+}
+
+pub(super) fn row_upload_session(row: &Row<'_>) -> rusqlite::Result<UploadSessionRecord> {
+    let received_raw: String = row.get(7)?;
+    Ok(UploadSessionRecord {
+        id: row.get(0)?,
+        attachment_id: row.get(1)?,
+        conversation_id: row.get(2)?,
+        uploader_bot_id: row.get(3)?,
+        total_size: row.get(4)?,
+        part_size: row.get(5)?,
+        total_parts: row.get(6)?,
+        received_parts: serde_json::from_str(&received_raw).unwrap_or_default(),
+        expected_sha256: row.get(8)?,
+        wrapped_fek: row.get(9)?,
+        fek_nonce: row.get(10)?,
+        nonce_prefix: row.get(11)?,
+        meta_nonce: row.get(12)?,
+        meta_ciphertext: row.get(13)?,
+        status: row.get(14)?,
+        expires_at: row.get(15)?,
+        created_at: row.get(16)?,
+        updated_at: row.get(17)?,
+    })
+}
+
 pub(super) const SELECT_INVITE: &str = "SELECT id, bound_bot_type, bound_name, default_trust_level, grant_role, created_by, expires_at, used_at, used_by_bot_id, revoked_at, created_at FROM invites";
 pub(super) const SELECT_BOT: &str = "SELECT id, bot_type, name, description, public_key, role, status, default_trust_level, created_at, disabled_at FROM bots";
 pub(super) const SELECT_PAIRING: &str = "SELECT id, user_code, secret_hash, bot_type, name, description, public_key, approver_bot_id, ticket_id, status, trust_level, scopes, approved_bot_id, connection_id, conversation_id, expires_at, resolved_at, resolved_by, created_at FROM pairing_requests";
 pub(super) const SELECT_CONNECTION: &str = "SELECT id, bot_a_id, bot_b_id, requested_by_type, requested_by_id, purpose, scopes, trust_level, status, approved_a_at, approved_b_at, conversation_id, expires_at, resolved_at, resolved_by, created_at, updated_at FROM connections";
 pub(super) const SELECT_CONVERSATION: &str = "SELECT id, kind, connection_id, title, status, encryption_scheme, kek_id, wrapped_dek, dek_nonce, created_at, updated_at FROM conversations";
 pub(super) const SELECT_MESSAGE: &str = "SELECT seq, id, conversation_id, sender_bot_id, reply_to, idempotency_key, encryption_scheme, key_id, nonce, ciphertext, aad_version, created_at FROM messages";
+pub(super) const SELECT_ATTACHMENT: &str = "SELECT seq, id, conversation_id, uploader_bot_id, message_id, kind, detected_content_type, size_bytes, encrypted_size_bytes, chunk_size, chunk_count, sha256, encryption_scheme, key_id, wrapped_fek, fek_nonce, nonce_prefix, meta_nonce, meta_ciphertext, aad_version, status, expires_at, created_at FROM attachments";
+pub(super) const SELECT_UPLOAD_SESSION: &str = "SELECT id, attachment_id, conversation_id, uploader_bot_id, total_size, part_size, total_parts, received_parts, expected_sha256, wrapped_fek, fek_nonce, nonce_prefix, meta_nonce, meta_ciphertext, status, expires_at, created_at, updated_at FROM upload_sessions";
 
 pub(super) fn fetch_connection_tx(
     conn: &Connection,

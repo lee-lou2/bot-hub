@@ -13,6 +13,26 @@ pub const TRUST_OPEN: &str = "open";
 pub const ROLE_MEMBER: &str = "member";
 pub const ROLE_APPROVER: &str = "approver";
 
+pub const ATT_STATUS_UPLOADED: &str = "uploaded";
+pub const ATT_STATUS_ATTACHED: &str = "attached";
+pub const ATT_STATUS_EXPIRED: &str = "expired";
+
+pub const UPLOAD_STATUS_OPEN: &str = "open";
+pub const UPLOAD_STATUS_COMPLETED: &str = "completed";
+pub const UPLOAD_STATUS_ABORTED: &str = "aborted";
+pub const UPLOAD_STATUS_EXPIRED: &str = "expired";
+
+pub fn validate_sha256_hex(raw: &str) -> AppResult<String> {
+    let s = raw.trim();
+    if s.len() != 64 || !s.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return Err(AppError::bad_request(
+            "invalid_sha256",
+            "sha256 must be exactly 64 hexadecimal characters",
+        ));
+    }
+    Ok(s.to_ascii_lowercase())
+}
+
 pub fn validate_bot_role(raw: &str) -> AppResult<String> {
     let s = raw.trim().to_ascii_lowercase();
     match s.as_str() {
@@ -343,6 +363,96 @@ pub struct StoredMessage {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AttachmentMeta {
+    pub filename: String,
+    pub content_type: String,
+}
+
+#[derive(Debug, Clone)]
+pub struct StoredAttachment {
+    pub seq: i64,
+    pub id: String,
+    pub conversation_id: String,
+    pub uploader_bot_id: String,
+    pub message_id: Option<String>,
+    pub kind: String,
+    pub detected_content_type: Option<String>,
+    pub size_bytes: i64,
+    pub encrypted_size_bytes: i64,
+    pub chunk_size: i64,
+    pub chunk_count: i64,
+    pub sha256: String,
+    pub encryption_scheme: String,
+    pub key_id: Option<String>,
+    pub wrapped_fek: String,
+    pub fek_nonce: String,
+    pub nonce_prefix: String,
+    pub meta_nonce: String,
+    pub meta_ciphertext: String,
+    pub aad_version: i64,
+    pub status: String,
+    pub expires_at: Option<String>,
+    pub created_at: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AttachmentView {
+    pub seq: i64,
+    pub id: String,
+    pub conversation_id: String,
+    pub uploader_bot_id: String,
+    pub message_id: Option<String>,
+    pub filename: String,
+    pub content_type: String,
+    pub detected_content_type: Option<String>,
+    pub kind: String,
+    pub size_bytes: i64,
+    pub sha256: String,
+    pub encryption_scheme: String,
+    pub status: String,
+    pub download_path: String,
+    pub created_at: String,
+}
+
+#[derive(Debug, Clone)]
+pub struct UploadSessionRecord {
+    pub id: String,
+    pub attachment_id: String,
+    pub conversation_id: String,
+    pub uploader_bot_id: String,
+    pub total_size: i64,
+    pub part_size: i64,
+    pub total_parts: i64,
+    pub received_parts: Vec<u32>,
+    pub expected_sha256: Option<String>,
+    pub wrapped_fek: String,
+    pub fek_nonce: String,
+    pub nonce_prefix: String,
+    pub meta_nonce: String,
+    pub meta_ciphertext: String,
+    pub status: String,
+    pub expires_at: String,
+    pub created_at: String,
+    pub updated_at: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct UploadSessionView {
+    pub id: String,
+    pub attachment_id: String,
+    pub conversation_id: String,
+    pub filename: String,
+    pub content_type: String,
+    pub total_size: i64,
+    pub part_size: i64,
+    pub total_parts: i64,
+    pub received_parts: Vec<u32>,
+    pub status: String,
+    pub expires_at: String,
+    pub created_at: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct MessageView {
     pub seq: i64,
     pub id: String,
@@ -351,6 +461,8 @@ pub struct MessageView {
     pub body: String,
     pub reply_to: Option<String>,
     pub encryption_scheme: String,
+    #[serde(default)]
+    pub attachments: Vec<AttachmentView>,
     pub created_at: String,
 }
 

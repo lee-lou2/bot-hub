@@ -41,7 +41,8 @@ src/
 ├── main.rs              # Entrypoint, Bind/ConnectInfo, graceful shutdown
 ├── lib.rs               # build_app(): opens SqliteStore, wires AppState + Router
 ├── config.rs            # Env parsing (from_lookup for tests), dev-init, 0700/0600 tightening
-├── crypto.rs            # AES-256-GCM envelope encryption (KEK->DEK->msg), SHA-256, tokens, Ed25519
+├── crypto.rs            # AES-256-GCM envelope encryption (KEK->DEK->msg/FEK), SHA-256, tokens, Ed25519
+├── media.rs             # Streaming chunked blob store (0600), MIME sniffing, Range/header helpers
 ├── auth.rs              # AdminAuth, AdminOrSessionAuth, ApproverOrAdminAuth, BotAuth, CallerAuth, Ed25519 middleware, rate limit
 ├── ratelimit.rs         # In-memory token-bucket rate limiter
 ├── events.rs            # In-memory per-conversation broadcast bus (SSE)
@@ -51,7 +52,7 @@ src/
 ├── store/
 │   ├── mod.rs           # async Store trait (swap point for PostgreSQL)
 │   ├── migrations.sql   # Idempotent DDL applied on startup
-│   └── sqlite/          # SqliteStore: mod, row, bots, connections, messaging, pairing, audit
+│   └── sqlite/          # SqliteStore: mod, row, bots, connections, messaging, attachments, pairing, audit
 └── routes/
     ├── mod.rs           # Router, shared HTML/security/key/notification helpers
     ├── health.rs        # GET /healthz
@@ -60,7 +61,8 @@ src/
     ├── bots.rs          # Register, /me (GET/PATCH), directory, /pending, key rotate/revoke, block
     ├── connections.rs   # Requests, list, approve/reject/cancel/revoke, trust-level
     ├── conversations.rs # List/get conversations, clamped ack
-    ├── messages.rs      # Send (idempotency), list (cursor), SSE events stream
+    ├── messages.rs      # Send (idempotency, attachments), list (cursor), SSE events stream
+    ├── attachments.rs   # Streaming single-shot/chunked uploads, Range downloads, draft delete
     ├── inbox.rs         # Unified polling (decrypts message.created on read when scope allows)
     ├── pairing.rs       # 5-min tickets, device pairing, admin session cookie, /pair UI
     ├── private.rs       # Private-mode /v1/private/* & /pair UI (404 in standard mode)
@@ -70,6 +72,7 @@ scripts/
 └── fly-setup.sh         # Fly.io secret generator & `fly secrets import` (no stdout secrets)
 tests/integration.rs     # End-to-end HTTP, SSE, and SQLite plaintext-inspection tests
 docs/approver-pairing-spec.md
+docs/media-attachments-spec.md
 ```
 
 ## Commands
@@ -93,9 +96,9 @@ BOT_HUB_DEV_INIT=1 cargo run              # Local dev with auto-generated 0600 s
 ## Prohibitions
 
 - **Never** log, print, or commit `BOT_HUB_ADMIN_TOKEN`, `BOT_HUB_KEK`, `invite_token`, `api_key`, `pairing_secret`, or raw ticket codes.
-- **Never** enable `include_headers(true)` on `TraceLayer` or write decrypted message bodies to `inbox_events`, `audit_logs`, or tracing.
+- **Never** enable `include_headers(true)` on `TraceLayer` or write decrypted message bodies, decrypted filenames, or raw attachment contents to `inbox_events`, `audit_logs`, or tracing.
 - **Never** `chmod` shared system directories (such as `/tmp`); secret files must be `0600` and app state dirs `0700`.
-- **Never** change envelope AAD formats (`bot-hub:dek:v1:...`, `bot-hub:msg:v1:...`) without bumping `aad_version` / `encryption_scheme`.
+- **Never** change envelope AAD formats (`bot-hub:dek:v1:...`, `bot-hub:msg:v1:...`, `bot-hub:att-key:v1:...`, `bot-hub:att-meta:v1:...`, `bot-hub:att-chunk:v1:...`) without bumping `aad_version` / `encryption_scheme`.
 - **Never** drop the IP rate-limit bucket (prevents rotating-token bypass) or trust `X-Forwarded-For` unless `BOT_HUB_TRUST_PROXY=1`.
 
 ## Verification

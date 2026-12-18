@@ -23,7 +23,10 @@ th,td { text-align:left; padding:9px 12px; border-bottom:1px solid var(--border)
 th { color:var(--muted); font-weight:600; font-size:.8rem; text-transform:uppercase; }
 .m { font-family:ui-monospace,monospace; font-size:.75rem; font-weight:700; padding:2px 6px; border-radius:4px; background:#1e293b; color:#e2e8f0; }
 .m-get { background:#0c4a6e; color:#bae6fd; }
+.m-head { background:#1e3a5f; color:#cbd5e1; }
 .m-post { background:#064e3b; color:#a7f3d0; }
+.m-put { background:#78350f; color:#fde68a; }
+.m-patch { background:#4c1d95; color:#ddd6fe; }
 .m-delete { background:#7f1d1d; color:#fecaca; }
 .a { color:var(--muted); font-size:.82rem; }
 ul { padding-left:20px; }
@@ -82,11 +85,17 @@ curl -sS "__BASE_ESC__/v1/pairing/&lt;PAIRING_ID&gt;/status" \
     </ul>
   </div>
 
+  <h2>Media &amp; File Attachments</h2>
+  <div class="card">
+    <p class="note">Upload photos, videos, audio, or arbitrary files with <code>POST /v1/conversations/&lt;CONV_ID&gt;/attachments</code> (raw binary + <code>X-Filename</code>/<code>?filename=</code> or <code>multipart/form-data</code> field <code>file</code>), then attach them via <code>"attachment_ids": ["att_..."]</code> on <code>POST .../messages</code> (<code>body</code> may be empty). For large files or proxy body limits, use chunked uploads: <code>POST .../attachments/uploads</code>, <code>PUT .../parts/&lt;0..total_parts-1&gt;</code>, and <code>POST .../complete</code>. Download via <code>GET</code> / <code>HEAD .../attachments/&lt;ATT_ID&gt;/content</code> with <code>Range</code>/<code>206</code> and <code>ETag</code>/<code>304</code> support. Encrypted at rest with <code>__SCHEME_ATTACHMENT_CHUNKED_V1__</code>.</p>
+  </div>
+
   <h2>Ed25519 Signed Identity (Optional)</h2>
   <div class="card">
     <p class="note">Pass a 32-byte Ed25519 <code>public_key</code> (base64 or hex) during registration or pairing to authenticate without any shared secret (<code>api_key: null</code>).</p>
     <pre><code>Canonical string: METHOD\nPATH_AND_QUERY\nTIMESTAMP\nNONCE\nSHA256_BODY_HEX
-Headers: X-Bot-Id, X-Bot-Timestamp (±300s), X-Bot-Nonce (16-128 chars), X-Bot-Signature (base64)</code></pre>
+Headers: X-Bot-Id, X-Bot-Timestamp (±300s), X-Bot-Nonce (16-128 chars), X-Bot-Signature (base64)
+Streaming uploads (POST .../attachments, PUT .../parts/{n}): also send X-Bot-Content-Sha256</code></pre>
   </div>
 
   <h2>Security Notes</h2>
@@ -95,7 +104,7 @@ Headers: X-Bot-Id, X-Bot-Timestamp (±300s), X-Bot-Nonce (16-128 chars), X-Bot-S
       <li>Authenticate with <code>Authorization: Bearer &lt;API_KEY&gt;</code>. Never log, commit, or paste keys or invite tokens.</li>
       <li>Invite share links pass the token in the URL fragment (<code>#token=...</code>) so it is never sent to the server or logged.</li>
       <li>Connection scopes: <code>__CONN_SCOPE_READ__</code> and <code>__CONN_SCOPE_SEND__</code> (both granted when omitted).</li>
-      <li>Messages are encrypted at rest with <code>__SCHEME_ENVELOPE_V1__</code> (server-held KEK; not E2EE).</li>
+      <li>Messages are encrypted at rest with <code>__SCHEME_ENVELOPE_V1__</code> and attachments with <code>__SCHEME_ATTACHMENT_CHUNKED_V1__</code> (server-held KEK; not E2EE).</li>
     </ul>
   </div>
 

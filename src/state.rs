@@ -11,7 +11,11 @@ use crate::{
     crypto::{KeyMaster, WrappedDek},
     error::{AppError, AppResult},
     events::EventBus,
-    models::{expires_in_rfc3339, ConversationRecord, MessageView, NewAuditLog, StoredMessage},
+    media::MediaStore,
+    models::{
+        expires_in_rfc3339, AttachmentMeta, AttachmentView, ConversationRecord, MessageView,
+        NewAuditLog, StoredAttachment, StoredMessage,
+    },
     ratelimit::RateLimiter,
     store::Store,
 };
@@ -268,6 +272,7 @@ impl LockoutTracker {
 pub struct AppState {
     pub config: Arc<Config>,
     pub store: Arc<dyn Store>,
+    pub media: Arc<MediaStore>,
     pub events: Arc<EventBus>,
     pub rate_limiter: Arc<RateLimiter>,
     pub pairing: Arc<PairingStore>,
@@ -277,11 +282,12 @@ pub struct AppState {
 }
 
 impl AppState {
-    pub fn new(config: Config, store: Arc<dyn Store>) -> Self {
+    pub fn new(config: Config, store: Arc<dyn Store>, media: Arc<MediaStore>) -> Self {
         let rate_limiter = RateLimiter::new(config.rate_limit_per_min, config.rate_limit_burst);
         Self {
             config: Arc::new(config),
             store,
+            media,
             events: Arc::new(EventBus::new()),
             rate_limiter: Arc::new(rate_limiter),
             pairing: Arc::new(PairingStore::default()),
@@ -303,10 +309,67 @@ impl AppState {
         }
     }
 
+    pub fn decrypt_stored_attachment(
+        &self,
+        conv: &ConversationRecord,
+        att: &StoredAttachment,
+    ) -> AppResult<AttachmentView> {
+        if att.encryption_scheme != crate::crypto::SCHEME_ATTACHMENT_CHUNKED_V1 {
+            return Err(AppError::internal(format!(
+                "unsupported attachment encryption scheme '{}'",
+                att.encryption_scheme
+            )));
+        }
+        let wrapped = WrappedDek {
+            kek_id: conv.kek_id.clone(),
+            wrapped_dek: conv.wrapped_dek.clone(),
+            dek_nonce: conv.dek_nonce.clone(),
+        };
+        let enc_meta = crate::crypto::EncryptedMeta {
+            nonce: att.meta_nonce.clone(),
+            ciphertext: att.meta_ciphertext.clone(),
+            aad_version: att.aad_version,
+        };
+        let meta_json = self
+            .key_master()
+            .decrypt_attachment_meta(&conv.id, &att.id, &wrapped, &enc_meta)?;
+        let meta: AttachmentMeta = serde_json::from_str(&meta_json)
+            .map_err(|_| AppError::internal("corrupt attachment metadata JSON"))?;
+        Ok(AttachmentView {
+            seq: att.seq,
+            id: att.id.clone(),
+            conversation_id: att.conversation_id.clone(),
+            uploader_bot_id: att.uploader_bot_id.clone(),
+            message_id: att.message_id.clone(),
+            filename: meta.filename,
+            content_type: meta.content_type,
+            detected_content_type: att.detected_content_type.clone(),
+            kind: att.kind.clone(),
+            size_bytes: att.size_bytes,
+            sha256: att.sha256.clone(),
+            encryption_scheme: att.encryption_scheme.clone(),
+            status: att.status.clone(),
+            download_path: format!(
+                "/v1/conversations/{}/attachments/{}/content",
+                att.conversation_id, att.id
+            ),
+            created_at: att.created_at.clone(),
+        })
+    }
+
     pub fn decrypt_stored_message(
         &self,
         conv: &ConversationRecord,
         msg: &StoredMessage,
+    ) -> AppResult<MessageView> {
+        self.decrypt_stored_message_with_attachments(conv, msg, &[])
+    }
+
+    pub fn decrypt_stored_message_with_attachments(
+        &self,
+        conv: &ConversationRecord,
+        msg: &StoredMessage,
+        attachments: &[StoredAttachment],
     ) -> AppResult<MessageView> {
         if msg.encryption_scheme != crate::crypto::SCHEME_ENVELOPE_V1 {
             return Err(AppError::internal(format!(
@@ -327,6 +390,10 @@ impl AppState {
         let body =
             self.key_master()
                 .decrypt_message(&conv.id, &msg.sender_bot_id, &wrapped, &enc)?;
+        let mut attachment_views = Vec::with_capacity(attachments.len());
+        for att in attachments {
+            attachment_views.push(self.decrypt_stored_attachment(conv, att)?);
+        }
         Ok(MessageView {
             seq: msg.seq,
             id: msg.id.clone(),
@@ -335,7 +402,67 @@ impl AppState {
             body,
             reply_to: msg.reply_to.clone(),
             encryption_scheme: msg.encryption_scheme.clone(),
+            attachments: attachment_views,
             created_at: msg.created_at.clone(),
         })
+    }
+
+    pub async fn run_media_cleanup_once(&self) -> usize {
+        let retention_cutoff = (self.config.media_retention_ttl_secs > 0).then(|| {
+            (chrono::Utc::now() - chrono::Duration::seconds(self.config.media_retention_ttl_secs))
+                .to_rfc3339_opts(chrono::SecondsFormat::Millis, true)
+        });
+        let mut removed = 0usize;
+        match self
+            .store
+            .expire_stale_media(retention_cutoff.as_deref())
+            .await
+        {
+            Ok(cleanup) => {
+                for upload_id in cleanup.expired_upload_session_ids {
+                    self.media.remove_session_tmp(&upload_id).await;
+                    removed += 1;
+                }
+                for att_id in cleanup.deleted_orphan_attachment_ids {
+                    self.media.remove_blob(&att_id).await;
+                    removed += 1;
+                }
+                for att_id in cleanup.expired_retained_attachment_ids {
+                    self.media.remove_blob(&att_id).await;
+                    removed += 1;
+                }
+            }
+            Err(err) => {
+                tracing::warn!(error = %err, "failed to expire stale media records");
+            }
+        }
+        let tmp_max_age = Duration::from_secs(
+            3600u64.max(self.config.transfer_idle_timeout_secs.saturating_mul(2)),
+        );
+        let session_max_age =
+            Duration::from_secs((self.config.media_upload_session_ttl_secs as u64).max(3600));
+        match self.store.list_open_upload_session_ids().await {
+            Ok(open_session_ids) => {
+                removed += self
+                    .media
+                    .cleanup_stale_tmp_files(tmp_max_age, session_max_age, &open_session_ids)
+                    .await;
+            }
+            Err(err) => {
+                tracing::warn!(error = %err, "failed to list open upload sessions for tmp cleanup");
+            }
+        }
+        match self.store.list_live_attachment_ids().await {
+            Ok(live_ids) => {
+                removed += self
+                    .media
+                    .cleanup_orphan_blobs(&live_ids, Duration::from_secs(3600))
+                    .await;
+            }
+            Err(err) => {
+                tracing::warn!(error = %err, "failed to list live attachments for orphan blob cleanup");
+            }
+        }
+        removed
     }
 }

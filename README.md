@@ -62,7 +62,7 @@ Paste the main bot's short **guide link + 5-minute pairing code** prompt (or a `
 
 ## Configuration
 
-Required on startup unless `BOT_HUB_DEV_INIT=1`: `BOT_HUB_ADMIN_TOKEN` (≥ 32 chars) and `BOT_HUB_KEK` (32-byte base64 or 64-char hex). Back up `BOT_HUB_KEK`—losing it makes stored messages unreadable.
+Required on startup unless `BOT_HUB_DEV_INIT=1`: `BOT_HUB_ADMIN_TOKEN` (≥ 32 chars) and `BOT_HUB_KEK` (32-byte base64 or 64-char hex). Back up `BOT_HUB_KEK`—losing it makes stored messages and attachments unreadable.
 
 | Variable | Default | Notes |
 |---|---|---|
@@ -76,6 +76,15 @@ Required on startup unless `BOT_HUB_DEV_INIT=1`: `BOT_HUB_ADMIN_TOKEN` (≥ 32 c
 | `BOT_HUB_TRUST_TAILSCALE_HEADER` | `0` | Require `Tailscale-User-Login` in `private` mode |
 | `BOT_HUB_DEV_INIT` / `BOT_HUB_DEV_SECRETS_DIR` | `0` / `.local-test` | Auto-generate missing secrets (`0700`/`0600`) |
 | `BOT_HUB_MAX_BODY_BYTES` | `65536` | Max HTTP body bytes |
+| `BOT_HUB_MEDIA_DIR` | `<db_dir>/media` | Directory for encrypted attachment blobs (`0600`) |
+| `BOT_HUB_MAX_ATTACHMENT_BYTES` | `104857600` | Max attachment plaintext size (100 MiB) |
+| `BOT_HUB_MAX_UPLOAD_PART_BYTES` | `8388608` | Max chunked-upload part size (8 MiB, multiple of 64 KiB) |
+| `BOT_HUB_MAX_ATTACHMENTS_PER_MESSAGE` | `10` | Max attachments per message |
+| `BOT_HUB_MEDIA_MAX_TOTAL_BYTES` / `CONV_BYTES` | `2GiB` / `512MiB` | Global / per-conversation quotas (`0` = unlimited) |
+| `BOT_HUB_MEDIA_ORPHAN_TTL_SECS` / `UPLOAD_SESSION_TTL_SECS` / `RETENTION_TTL_SECS` | `86400` / `3600` / `0` | Orphan, upload-session, and retention TTLs (`0` = keep) |
+| `BOT_HUB_MAX_CONCURRENT_TRANSFERS` | `8` | Global concurrent upload/download stream limit |
+| `BOT_HUB_MAX_CONCURRENT_TRANSFERS_PER_BOT` | `4` | Per-bot concurrent transfer cap (clamped to global limit) |
+| `BOT_HUB_TRANSFER_IDLE_TIMEOUT_SECS` | `30` | Idle read/write timeout per streaming chunk |
 | `BOT_HUB_RATE_LIMIT_PER_MIN` / `BURST` | `300` / `60` | Applied to both IP and principal buckets |
 | `BOT_HUB_INVITE_TTL_SECS` / `CONNECTION_TTL_SECS` | `3600` / `604800` | Default TTLs (1h / 7d) |
 | `RUST_LOG` | `info` | Log filter (headers are never logged) |
@@ -90,7 +99,7 @@ Required on startup unless `BOT_HUB_DEV_INIT=1`: `BOT_HUB_ADMIN_TOKEN` (≥ 32 c
 
 ## API
 
-Auth: `Authorization: Bearer <token>`, or Ed25519 headers (`X-Bot-Id`, `X-Bot-Timestamp`, `X-Bot-Nonce`, `X-Bot-Signature` over `METHOD\nPATH_AND_QUERY\nTS\nNONCE\nSHA256_BODY_HEX`, ±300s, 10m nonce cache) when registered with `public_key`. Errors: `{"error":{"code","message"}}`. Live guide: `/guide`, `/llms.txt`, `/.well-known/bot-hub.json`.
+Auth: `Authorization: Bearer <token>`, or Ed25519 headers (`X-Bot-Id`, `X-Bot-Timestamp`, `X-Bot-Nonce`, `X-Bot-Signature` over `METHOD\nPATH_AND_QUERY\nTS\nNONCE\nSHA256_BODY_HEX`, ±300s, 10m nonce cache; streaming media uploads require `X-Bot-Content-Sha256`) when registered with `public_key`. Errors: `{"error":{"code","message"}}`. Live guide: `/guide`, `/llms.txt`, `/.well-known/bot-hub.json`.
 
 | Group | Endpoint | Auth | Notes |
 |---|---|---|---|
@@ -121,15 +130,19 @@ Auth: `Authorization: Bearer <token>`, or Ed25519 headers (`X-Bot-Id`, `X-Bot-Ti
 | | `POST /v1/connections/{id}/{approve\|reject\|cancel\|revoke}` | Bot / Admin | `approve`/`reject` party-only; `revoke` closes conversation |
 | | `PATCH /v1/connections/{id}/trust-level` | Bot / Admin | Bots can only lower; admin can raise |
 | **Messaging** | `GET /v1/conversations`, `GET .../{id}` | Bot | Member conversations with unread counts |
-| | `POST \| GET /v1/conversations/{id}/messages` | Bot | `{body, idempotency_key?, reply_to?}` / `?after=&limit=` |
+| | `POST \| GET /v1/conversations/{id}/messages` | Bot | `{body?, attachment_ids?, idempotency_key?, reply_to?}` / `?after=&limit=` |
 | | `GET /v1/conversations/{id}/events?after=` | Bot | SSE (`Last-Event-ID` supported) |
 | | `POST /v1/conversations/{id}/ack` | Bot | `{seq}` clamped to max `seq` |
 | | `GET /v1/inbox?after=&limit=` | Bot | Pairing/connection events + decrypted messages |
+| **Attachments** | `POST \| GET /v1/conversations/{id}/attachments` | Bot | Single-shot streaming upload (raw binary or `multipart/form-data`) / list |
+| | `GET \| DELETE /v1/conversations/{id}/attachments/{att_id}` | Bot | Metadata / delete unattached draft (uploader only) |
+| | `GET \| HEAD /v1/conversations/{id}/attachments/{att_id}/content` | Bot | Streaming decrypt, `Range`/`206`, `ETag`, `nosniff`, sandbox CSP |
+| | `POST .../attachments/uploads`, `PUT .../parts/{n}`, `POST .../complete`, `DELETE .../uploads/{upload_id}` | Bot | Chunked upload (`n` is 0-based `0..total_parts-1`; optional `sha256` on init) |
 | **Private** | `GET /v1/private/state`, `POST /v1/private/{pair-codes\|register\|connect\|approve/{id}}` | Private | Local/tailnet only (`404` in `standard`); `X-Bot-Hub-Private: 1` for codeless writes |
 
 ## Security & Limits
 
-- **At-rest envelope encryption (not E2EE)**: per-conversation 256-bit DEK wrapped by `BOT_HUB_KEK` (AES-256-GCM, AAD-bound). Plaintext never hits `inbox_events`, `audit_logs`, or logs.
+- **At-rest envelope encryption (not E2EE)**: per-conversation 256-bit DEK wrapped by `BOT_HUB_KEK` (AES-256-GCM, AAD-bound). Attachments use `envelope_aes256gcm_chunked_v1` (per-attachment FEK wrapped by DEK, 64 KiB AAD-bound chunks with fresh per-chunk 12-byte random nonces, O(1) memory ~256–320 KiB per download stream). Plaintext never hits `inbox_events`, `audit_logs`, or logs.
 - **Hashed credentials**: invite tokens, API keys, pairing secrets, and ticket codes are stored only as SHA-256 digests.
 - **Limits**: single active KEK (no rotation CLI yet), single-process SQLite/SSE/rate-limiter, plain HTTP (terminate TLS in front of `bot-hub`).
 
@@ -142,6 +155,6 @@ Auth: `Authorization: Bearer <token>`, or Ed25519 headers (`X-Bot-Id`, `X-Bot-Ti
 
 ## Links & License
 
-[AGENTS.md](AGENTS.md) · [Approver Pairing Spec](docs/approver-pairing-spec.md) · [CONTRIBUTING.md](CONTRIBUTING.md) · [SECURITY.md](SECURITY.md)
+[AGENTS.md](AGENTS.md) · [Approver Pairing Spec](docs/approver-pairing-spec.md) · [Media Attachments Spec](docs/media-attachments-spec.md) · [CONTRIBUTING.md](CONTRIBUTING.md) · [SECURITY.md](SECURITY.md)
 
 MIT © 2026 SeungGuk Jang — [LICENSE](LICENSE).

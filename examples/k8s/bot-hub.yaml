@@ -66,6 +66,27 @@ spec:
               value: "https://bots.example.com"
             - name: BOT_HUB_DB_PATH
               value: "/data/bot-hub.db"
+            - name: BOT_HUB_MEDIA_DIR
+              value: "/data/media"
+            # Optional encrypted media attachment limits (shown with defaults):
+            # - name: BOT_HUB_MAX_ATTACHMENT_BYTES
+            #   value: "104857600"
+            # - name: BOT_HUB_MAX_ATTACHMENTS_PER_MESSAGE
+            #   value: "10"
+            # - name: BOT_HUB_MAX_UPLOAD_PART_BYTES
+            #   value: "8388608"
+            # - name: BOT_HUB_MEDIA_MAX_TOTAL_BYTES
+            #   value: "2147483648"
+            # - name: BOT_HUB_MEDIA_MAX_CONV_BYTES
+            #   value: "536870912"
+            # - name: BOT_HUB_MEDIA_ORPHAN_TTL_SECS
+            #   value: "86400"
+            # - name: BOT_HUB_MEDIA_UPLOAD_SESSION_TTL_SECS
+            #   value: "3600"
+            # - name: BOT_HUB_MEDIA_RETENTION_TTL_SECS
+            #   value: "0"
+            # - name: BOT_HUB_MAX_CONCURRENT_TRANSFERS
+            #   value: "8"
             # Safe only when the NetworkPolicy below restricts traffic to your ingress proxy.
             - name: BOT_HUB_TRUST_PROXY
               value: "1"
