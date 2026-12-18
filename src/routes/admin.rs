@@ -12,7 +12,10 @@ use crate::{
     crypto::{generate_token, sha256_hex},
     error::{AppError, AppJson, AppResult},
     events::LiveEvent,
-    models::{validate_bot_type, validate_name, validate_trust_level, NewAuditLog},
+    models::{
+        validate_bot_role, validate_bot_type, validate_name, validate_trust_level, NewAuditLog,
+        ROLE_MEMBER,
+    },
     routes::guide::{percent_encode_component, resolve_base_url},
     state::AppState,
     store::CreateInviteInput,
@@ -23,6 +26,7 @@ pub struct CreateInviteReq {
     pub bot_type: Option<String>,
     pub name: Option<String>,
     pub default_trust_level: Option<String>,
+    pub role: Option<String>,
     pub connect_to_bot_id: Option<String>,
     pub expires_in_secs: Option<i64>,
 }
@@ -36,6 +40,7 @@ pub struct CreateInviteResp {
     pub bound_bot_type: Option<String>,
     pub bound_name: Option<String>,
     pub default_trust_level: Option<String>,
+    pub grant_role: String,
     pub expires_at: String,
     pub created_at: String,
 }
@@ -53,6 +58,10 @@ pub async fn create_invite(
         .as_deref()
         .map(validate_trust_level)
         .transpose()?;
+    let grant_role = match req.role.as_deref() {
+        Some(raw) => validate_bot_role(raw)?,
+        None => ROLE_MEMBER.to_string(),
+    };
     if let Some(ref peer_id) = req.connect_to_bot_id {
         if !peer_id.trim().is_empty() && state.store.get_bot(peer_id.trim()).await?.is_none() {
             return Err(AppError::not_found(
@@ -84,6 +93,7 @@ pub async fn create_invite(
             bound_bot_type: bound_bot_type.clone(),
             bound_name: bound_name.clone(),
             default_trust_level: default_trust_level.clone(),
+            grant_role: grant_role.clone(),
             expires_at: expires_at.clone(),
         })
         .await?;
@@ -156,6 +166,7 @@ pub async fn create_invite(
             bound_bot_type: rec.bound_bot_type,
             bound_name: rec.bound_name,
             default_trust_level: rec.default_trust_level,
+            grant_role: rec.grant_role,
             expires_at: rec.expires_at,
             created_at: rec.created_at,
         }),
@@ -241,6 +252,32 @@ pub async fn enable_bot(
             target_type: Some("bot".to_string()),
             target_id: Some(bot.id.clone()),
             detail: None,
+        })
+        .await;
+    Ok(Json(json!({ "bot": bot })))
+}
+
+#[derive(Deserialize)]
+pub struct SetBotRoleReq {
+    pub role: String,
+}
+
+pub async fn set_bot_role(
+    _admin: AdminAuth,
+    State(state): State<AppState>,
+    Path(bot_id): Path<String>,
+    AppJson(req): AppJson<SetBotRoleReq>,
+) -> AppResult<Json<serde_json::Value>> {
+    let role = validate_bot_role(&req.role)?;
+    let bot = state.store.set_bot_role(&bot_id, &role).await?;
+    state
+        .record_audit(NewAuditLog {
+            actor_type: "admin".to_string(),
+            actor_id: Some("admin".to_string()),
+            action: "bot.role_updated".to_string(),
+            target_type: Some("bot".to_string()),
+            target_id: Some(bot.id.clone()),
+            detail: Some(json!({ "role": bot.role })),
         })
         .await;
     Ok(Json(json!({ "bot": bot })))

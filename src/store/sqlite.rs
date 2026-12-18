@@ -14,13 +14,13 @@ use crate::{
         canonical_pair, is_expired, now_rfc3339, trust_rank, ApiKeyMeta, AuditLogRecord,
         AuthenticatedKey, BotDirectoryEntry, BotRecord, ConnectionRecord, ConversationMemberView,
         ConversationRecord, ConversationView, InboxEventRecord, InviteRecord, NewAuditLog,
-        PairingRequestRecord, StoredMessage, TRUST_STRICT,
+        PairingRequestRecord, PairingTicketRecord, StoredMessage, TRUST_STRICT,
     },
     store::{
-        ApproveOutcome, ClaimPairingOutcome, CreateApiKeyInput, CreateConnectionInput,
-        CreateInviteInput, CreatePairingRequestInput, DisableBotOutcome, InsertMessageInput,
-        InsertMessageOutcome, RegisterBotDirectInput, RegisterBotInput, Store,
-        UpdateBotProfileInput,
+        ApproveOutcome, ApprovePairingInput, ApprovePairingOutcome, ClaimPairingOutcome,
+        CreateApiKeyInput, CreateConnectionInput, CreateInviteInput, CreatePairingRequestInput,
+        CreatePairingTicketInput, DisableBotOutcome, InsertMessageInput, InsertMessageOutcome,
+        RegisterBotDirectInput, RegisterBotInput, Store, UpdateBotProfileInput,
     },
 };
 
@@ -56,11 +56,23 @@ impl SqliteStore {
             ensure_column(&tx, "invites", "default_trust_level", "TEXT")?;
             ensure_column(
                 &tx,
+                "invites",
+                "grant_role",
+                "TEXT NOT NULL DEFAULT 'member'",
+            )?;
+            ensure_column(
+                &tx,
                 "bots",
                 "default_trust_level",
                 "TEXT NOT NULL DEFAULT 'strict'",
             )?;
             ensure_column(&tx, "bots", "public_key", "TEXT")?;
+            ensure_column(&tx, "bots", "role", "TEXT NOT NULL DEFAULT 'member'")?;
+            ensure_column(&tx, "pairing_requests", "approver_bot_id", "TEXT")?;
+            ensure_column(&tx, "pairing_requests", "ticket_id", "TEXT")?;
+            ensure_column(&tx, "pairing_requests", "scopes", "TEXT")?;
+            ensure_column(&tx, "pairing_requests", "connection_id", "TEXT")?;
+            ensure_column(&tx, "pairing_requests", "conversation_id", "TEXT")?;
             ensure_column(
                 &tx,
                 "connections",
@@ -137,12 +149,13 @@ fn row_invite(row: &Row<'_>) -> rusqlite::Result<InviteRecord> {
         bound_bot_type: row.get(1)?,
         bound_name: row.get(2)?,
         default_trust_level: row.get(3)?,
-        created_by: row.get(4)?,
-        expires_at: row.get(5)?,
-        used_at: row.get(6)?,
-        used_by_bot_id: row.get(7)?,
-        revoked_at: row.get(8)?,
-        created_at: row.get(9)?,
+        grant_role: row.get(4)?,
+        created_by: row.get(5)?,
+        expires_at: row.get(6)?,
+        used_at: row.get(7)?,
+        used_by_bot_id: row.get(8)?,
+        revoked_at: row.get(9)?,
+        created_at: row.get(10)?,
     })
 }
 
@@ -153,14 +166,29 @@ fn row_bot(row: &Row<'_>) -> rusqlite::Result<BotRecord> {
         name: row.get(2)?,
         description: row.get(3)?,
         public_key: row.get(4)?,
-        status: row.get(5)?,
-        default_trust_level: row.get(6)?,
+        role: row.get(5)?,
+        status: row.get(6)?,
+        default_trust_level: row.get(7)?,
+        created_at: row.get(8)?,
+        disabled_at: row.get(9)?,
+    })
+}
+
+fn row_pairing_ticket(row: &Row<'_>) -> rusqlite::Result<PairingTicketRecord> {
+    Ok(PairingTicketRecord {
+        id: row.get(0)?,
+        issued_by_type: row.get(1)?,
+        approver_bot_id: row.get(2)?,
+        purpose: row.get(3)?,
+        expires_at: row.get(4)?,
+        used_at: row.get(5)?,
+        used_by_pairing_id: row.get(6)?,
         created_at: row.get(7)?,
-        disabled_at: row.get(8)?,
     })
 }
 
 fn row_pairing(row: &Row<'_>) -> rusqlite::Result<PairingRequestRecord> {
+    let scopes_raw: Option<String> = row.get(11)?;
     Ok(PairingRequestRecord {
         id: row.get(0)?,
         user_code: row.get(1)?,
@@ -169,13 +197,18 @@ fn row_pairing(row: &Row<'_>) -> rusqlite::Result<PairingRequestRecord> {
         name: row.get(4)?,
         description: row.get(5)?,
         public_key: row.get(6)?,
-        status: row.get(7)?,
-        trust_level: row.get(8)?,
-        approved_bot_id: row.get(9)?,
-        expires_at: row.get(10)?,
-        resolved_at: row.get(11)?,
-        resolved_by: row.get(12)?,
-        created_at: row.get(13)?,
+        approver_bot_id: row.get(7)?,
+        ticket_id: row.get(8)?,
+        status: row.get(9)?,
+        trust_level: row.get(10)?,
+        scopes: scopes_raw.map(|s| parse_scopes(&s)),
+        approved_bot_id: row.get(12)?,
+        connection_id: row.get(13)?,
+        conversation_id: row.get(14)?,
+        expires_at: row.get(15)?,
+        resolved_at: row.get(16)?,
+        resolved_by: row.get(17)?,
+        created_at: row.get(18)?,
     })
 }
 
@@ -235,9 +268,9 @@ fn row_message(row: &Row<'_>) -> rusqlite::Result<StoredMessage> {
     })
 }
 
-const SELECT_INVITE: &str = "SELECT id, bound_bot_type, bound_name, default_trust_level, created_by, expires_at, used_at, used_by_bot_id, revoked_at, created_at FROM invites";
-const SELECT_BOT: &str = "SELECT id, bot_type, name, description, public_key, status, default_trust_level, created_at, disabled_at FROM bots";
-const SELECT_PAIRING: &str = "SELECT id, user_code, secret_hash, bot_type, name, description, public_key, status, trust_level, approved_bot_id, expires_at, resolved_at, resolved_by, created_at FROM pairing_requests";
+const SELECT_INVITE: &str = "SELECT id, bound_bot_type, bound_name, default_trust_level, grant_role, created_by, expires_at, used_at, used_by_bot_id, revoked_at, created_at FROM invites";
+const SELECT_BOT: &str = "SELECT id, bot_type, name, description, public_key, role, status, default_trust_level, created_at, disabled_at FROM bots";
+const SELECT_PAIRING: &str = "SELECT id, user_code, secret_hash, bot_type, name, description, public_key, approver_bot_id, ticket_id, status, trust_level, scopes, approved_bot_id, connection_id, conversation_id, expires_at, resolved_at, resolved_by, created_at FROM pairing_requests";
 const SELECT_CONNECTION: &str = "SELECT id, bot_a_id, bot_b_id, requested_by_type, requested_by_id, purpose, scopes, trust_level, status, approved_a_at, approved_b_at, conversation_id, expires_at, resolved_at, resolved_by, created_at, updated_at FROM connections";
 const SELECT_CONVERSATION: &str = "SELECT id, kind, connection_id, title, status, encryption_scheme, kek_id, wrapped_dek, dek_nonce, created_at, updated_at FROM conversations";
 const SELECT_MESSAGE: &str = "SELECT seq, id, conversation_id, sender_bot_id, reply_to, idempotency_key, encryption_scheme, key_id, nonce, ciphertext, aad_version, created_at FROM messages";
@@ -359,14 +392,15 @@ impl Store for SqliteStore {
         self.with_conn(move |conn| {
             let now = now_rfc3339();
             conn.execute(
-                "INSERT INTO invites (id, token_hash, bound_bot_type, bound_name, default_trust_level, created_by, expires_at, created_at)
-                 VALUES (?1, ?2, ?3, ?4, ?5, 'admin', ?6, ?7)",
+                "INSERT INTO invites (id, token_hash, bound_bot_type, bound_name, default_trust_level, grant_role, created_by, expires_at, created_at)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, 'admin', ?7, ?8)",
                 params![
                     input.id,
                     input.token_hash,
                     input.bound_bot_type,
                     input.bound_name,
                     input.default_trust_level,
+                    input.grant_role,
                     input.expires_at,
                     now
                 ],
@@ -516,14 +550,15 @@ impl Store for SqliteStore {
                 .unwrap_or(TRUST_STRICT);
             let now = now_rfc3339();
             tx.execute(
-                "INSERT INTO bots (id, bot_type, name, description, public_key, status, default_trust_level, created_at)
-                 VALUES (?1, ?2, ?3, ?4, ?5, 'active', ?6, ?7)",
+                "INSERT INTO bots (id, bot_type, name, description, public_key, role, status, default_trust_level, created_at)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, 'active', ?7, ?8)",
                 params![
                     input.bot_id,
                     input.bot_type,
                     input.name,
                     input.description,
                     input.public_key,
+                    invite.grant_role,
                     default_trust,
                     now
                 ],
@@ -765,6 +800,22 @@ impl Store for SqliteStore {
                 return Ok(true);
             }
 
+            let pending_pairing: i64 = conn
+                .query_row(
+                    "SELECT EXISTS(
+                        SELECT 1 FROM pairing_requests
+                        WHERE status = 'pending'
+                          AND expires_at > ?2
+                          AND approver_bot_id = ?1
+                    )",
+                    params![bot_id, now],
+                    |r| r.get(0),
+                )
+                .map_err(db_err)?;
+            if pending_pairing != 0 {
+                return Ok(true);
+            }
+
             let unread_msg: i64 = conn
                 .query_row(
                     "SELECT EXISTS(
@@ -911,12 +962,41 @@ impl Store for SqliteStore {
         .await
     }
 
+    async fn set_bot_role(&self, bot_id: &str, role: &str) -> AppResult<BotRecord> {
+        let bot_id = bot_id.to_string();
+        let role = role.to_string();
+        self.with_conn(move |conn| {
+            let tx = conn
+                .transaction_with_behavior(TransactionBehavior::Immediate)
+                .map_err(db_err)?;
+            let changed = tx
+                .execute(
+                    "UPDATE bots SET role = ?1 WHERE id = ?2",
+                    params![role, bot_id],
+                )
+                .map_err(db_err)?;
+            if changed == 0 {
+                return Err(AppError::not_found("bot_not_found", "bot not found"));
+            }
+            let bot = tx
+                .query_row(
+                    &format!("{SELECT_BOT} WHERE id = ?1"),
+                    params![bot_id],
+                    row_bot,
+                )
+                .map_err(db_err)?;
+            tx.commit().map_err(db_err)?;
+            Ok(bot)
+        })
+        .await
+    }
+
     async fn find_api_key_by_hash(&self, key_hash: &str) -> AppResult<Option<AuthenticatedKey>> {
         let key_hash = key_hash.to_string();
         self.with_conn(move |conn| {
             conn.query_row(
                 "SELECT k.id, k.scopes, k.expires_at, k.revoked_at,
-                        b.id, b.bot_type, b.name, b.description, b.public_key, b.status, b.default_trust_level, b.created_at, b.disabled_at
+                        b.id, b.bot_type, b.name, b.description, b.public_key, b.role, b.status, b.default_trust_level, b.created_at, b.disabled_at
                  FROM api_keys k
                  JOIN bots b ON b.id = k.bot_id
                  WHERE k.key_hash = ?1",
@@ -934,10 +1014,11 @@ impl Store for SqliteStore {
                             name: row.get(6)?,
                             description: row.get(7)?,
                             public_key: row.get(8)?,
-                            status: row.get(9)?,
-                            default_trust_level: row.get(10)?,
-                            created_at: row.get(11)?,
-                            disabled_at: row.get(12)?,
+                            role: row.get(9)?,
+                            status: row.get(10)?,
+                            default_trust_level: row.get(11)?,
+                            created_at: row.get(12)?,
+                            disabled_at: row.get(13)?,
                         },
                     })
                 },
@@ -1973,6 +2054,56 @@ impl Store for SqliteStore {
         .await
     }
 
+    async fn create_pairing_ticket(
+        &self,
+        input: CreatePairingTicketInput,
+    ) -> AppResult<PairingTicketRecord> {
+        self.with_conn(move |conn| {
+            let tx = conn
+                .transaction_with_behavior(TransactionBehavior::Immediate)
+                .map_err(db_err)?;
+            let now = now_rfc3339();
+            // Prune expired or used tickets so code hashes don't linger.
+            tx.execute(
+                "DELETE FROM pairing_tickets WHERE expires_at <= ?1 OR used_at IS NOT NULL",
+                params![now],
+            )
+            .map_err(db_err)?;
+            tx.execute(
+                "INSERT INTO pairing_tickets (id, code_hash, issued_by_type, approver_bot_id, purpose, expires_at, created_at)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+                params![
+                    input.id,
+                    input.code_hash,
+                    input.issued_by_type,
+                    input.approver_bot_id,
+                    input.purpose,
+                    input.expires_at,
+                    now
+                ],
+            )
+            .map_err(|e| match e {
+                rusqlite::Error::SqliteFailure(fe, _)
+                    if fe.code == rusqlite::ErrorCode::ConstraintViolation =>
+                {
+                    AppError::conflict("code_collision", "ticket code collision; retry")
+                }
+                other => db_err(other),
+            })?;
+            let rec = tx
+                .query_row(
+                    "SELECT id, issued_by_type, approver_bot_id, purpose, expires_at, used_at, used_by_pairing_id, created_at
+                     FROM pairing_tickets WHERE id = ?1",
+                    params![input.id],
+                    row_pairing_ticket,
+                )
+                .map_err(db_err)?;
+            tx.commit().map_err(db_err)?;
+            Ok(rec)
+        })
+        .await
+    }
+
     async fn create_pairing_request(
         &self,
         input: CreatePairingRequestInput,
@@ -2003,16 +2134,41 @@ impl Store for SqliteStore {
                     "a bot with the same bot_type and name already exists",
                 ));
             }
-            // Retry-safe: if user_code collided with an old expired/claimed row, rename old code or rely on caller;
-            // we delete finished/expired rows older than 1 day if matching user_code.
+
+            let (mut approver_bot_id, mut ticket_id) = (None, None);
+            if let Some(ref code_hash) = input.ticket_code_hash {
+                let found: Option<(String, Option<String>, String, Option<String>)> = tx
+                    .query_row(
+                        "SELECT id, approver_bot_id, expires_at, used_at FROM pairing_tickets WHERE code_hash = ?1",
+                        params![code_hash],
+                        |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+                    )
+                    .optional()
+                    .map_err(db_err)?;
+                let Some((tid, abid, exp, used)) = found else {
+                    return Err(AppError::unauthorized(
+                        "invalid_pairing_ticket",
+                        "pairing code is invalid or expired",
+                    ));
+                };
+                if used.is_some() || is_expired(&exp) {
+                    return Err(AppError::unauthorized(
+                        "invalid_pairing_ticket",
+                        "pairing code is invalid or expired",
+                    ));
+                }
+                approver_bot_id = abid;
+                ticket_id = Some(tid);
+            }
+
             tx.execute(
                 "DELETE FROM pairing_requests WHERE user_code = ?1 AND status IN ('expired', 'rejected', 'claimed')",
                 params![input.user_code],
             )
             .map_err(db_err)?;
             tx.execute(
-                "INSERT INTO pairing_requests (id, user_code, secret_hash, bot_type, name, description, public_key, status, expires_at, created_at)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, 'pending', ?8, ?9)",
+                "INSERT INTO pairing_requests (id, user_code, secret_hash, bot_type, name, description, public_key, approver_bot_id, ticket_id, status, expires_at, created_at)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, 'pending', ?10, ?11)",
                 params![
                     input.id,
                     input.user_code,
@@ -2021,6 +2177,8 @@ impl Store for SqliteStore {
                     input.name,
                     input.description,
                     input.public_key,
+                    approver_bot_id,
+                    ticket_id,
                     input.expires_at,
                     now
                 ],
@@ -2033,6 +2191,23 @@ impl Store for SqliteStore {
                 }
                 other => db_err(other),
             })?;
+
+            if let Some(ref tid) = ticket_id {
+                let changed = tx
+                    .execute(
+                        "UPDATE pairing_tickets SET used_at = ?1, used_by_pairing_id = ?2
+                         WHERE id = ?3 AND used_at IS NULL",
+                        params![now, input.id, tid],
+                    )
+                    .map_err(db_err)?;
+                if changed != 1 {
+                    return Err(AppError::unauthorized(
+                        "invalid_pairing_ticket",
+                        "pairing code was already used",
+                    ));
+                }
+            }
+
             let rec = tx
                 .query_row(
                     &format!("{SELECT_PAIRING} WHERE id = ?1"),
@@ -2107,17 +2282,52 @@ impl Store for SqliteStore {
         .await
     }
 
+    async fn list_pending_pairing_requests(
+        &self,
+        approver_bot_id: Option<&str>,
+    ) -> AppResult<Vec<PairingRequestRecord>> {
+        let approver = approver_bot_id.map(str::to_string);
+        self.with_conn(move |conn| {
+            let now = now_rfc3339();
+            let _ = conn.execute(
+                "UPDATE pairing_requests SET status = 'expired', resolved_at = ?1, resolved_by = 'system'
+                 WHERE status = 'pending' AND expires_at <= ?1",
+                params![now],
+            );
+            let rows = if let Some(ref abid) = approver {
+                let mut stmt = conn
+                    .prepare(&format!(
+                        "{SELECT_PAIRING} WHERE status = 'pending' AND approver_bot_id = ?1 ORDER BY created_at DESC LIMIT 100"
+                    ))
+                    .map_err(db_err)?;
+                let v = stmt
+                    .query_map(params![abid], row_pairing)
+                    .map_err(db_err)?
+                    .collect::<Result<Vec<_>, _>>()
+                    .map_err(db_err)?;
+                v
+            } else {
+                let mut stmt = conn
+                    .prepare(&format!(
+                        "{SELECT_PAIRING} WHERE status = 'pending' ORDER BY created_at DESC LIMIT 100"
+                    ))
+                    .map_err(db_err)?;
+                let v = stmt
+                    .query_map([], row_pairing)
+                    .map_err(db_err)?
+                    .collect::<Result<Vec<_>, _>>()
+                    .map_err(db_err)?;
+                v
+            };
+            Ok(rows)
+        })
+        .await
+    }
+
     async fn approve_pairing_request(
         &self,
-        id: &str,
-        bot_id: &str,
-        trust_level: &str,
-        actor: &str,
-    ) -> AppResult<(PairingRequestRecord, BotRecord)> {
-        let id = id.to_string();
-        let bot_id = bot_id.to_string();
-        let trust_level = trust_level.to_string();
-        let actor = actor.to_string();
+        input: ApprovePairingInput,
+    ) -> AppResult<ApprovePairingOutcome> {
         self.with_conn(move |conn| {
             let tx = conn
                 .transaction_with_behavior(TransactionBehavior::Immediate)
@@ -2125,7 +2335,7 @@ impl Store for SqliteStore {
             let mut rec = tx
                 .query_row(
                     &format!("{SELECT_PAIRING} WHERE id = ?1"),
-                    params![id],
+                    params![input.id],
                     row_pairing,
                 )
                 .optional()
@@ -2166,41 +2376,129 @@ impl Store for SqliteStore {
                     "a bot with the same bot_type and name already exists",
                 ));
             }
+            // Newly paired bots always receive role='member' (never 'approver').
             tx.execute(
-                "INSERT INTO bots (id, bot_type, name, description, public_key, status, default_trust_level, created_at)
-                 VALUES (?1, ?2, ?3, ?4, ?5, 'active', ?6, ?7)",
+                "INSERT INTO bots (id, bot_type, name, description, public_key, role, status, default_trust_level, created_at)
+                 VALUES (?1, ?2, ?3, ?4, ?5, 'member', 'active', ?6, ?7)",
                 params![
-                    bot_id,
+                    input.bot_id,
                     rec.bot_type,
                     rec.name,
                     rec.description,
                     rec.public_key,
-                    trust_level,
+                    input.trust_level,
                     now
                 ],
             )
             .map_err(db_err)?;
+
+            let scopes_json = serde_json::to_string(&input.scopes)
+                .map_err(|e| AppError::internal(format!("failed to serialize scopes: {e}")))?;
+
+            let mut created_conn = None;
+            let mut conn_id_opt = None;
+            let mut conv_id_opt = None;
+            if input.connect_to_approver {
+                if let Some(ref main_id) = rec.approver_bot_id {
+                    let main_active: Option<i64> = tx
+                        .query_row(
+                            "SELECT 1 FROM bots WHERE id = ?1 AND status = 'active' LIMIT 1",
+                            params![main_id],
+                            |r| r.get(0),
+                        )
+                        .optional()
+                        .map_err(db_err)?;
+                    if main_active.is_some() {
+                        let wrapped = input.wrapped_dek.as_ref().ok_or_else(|| {
+                            AppError::internal("missing wrapped DEK for auto-connect")
+                        })?;
+                        let (canon_a, canon_b) = canonical_pair(main_id, &input.bot_id);
+                        tx.execute(
+                            "INSERT INTO conversations (id, kind, connection_id, status, encryption_scheme, kek_id, wrapped_dek, dek_nonce, created_at, updated_at)
+                             VALUES (?1, 'direct', ?2, 'active', ?3, ?4, ?5, ?6, ?7, ?7)",
+                            params![
+                                input.new_conversation_id,
+                                input.new_connection_id,
+                                SCHEME_ENVELOPE_V1,
+                                wrapped.kek_id,
+                                wrapped.wrapped_dek,
+                                wrapped.dek_nonce,
+                                now
+                            ],
+                        )
+                        .map_err(db_err)?;
+                        tx.execute(
+                            "INSERT INTO conversation_members (conversation_id, bot_id, role, last_read_seq, joined_at)
+                             VALUES (?1, ?2, 'member', 0, ?3), (?1, ?4, 'member', 0, ?3)",
+                            params![input.new_conversation_id, canon_a, now, canon_b],
+                        )
+                        .map_err(db_err)?;
+                        let (req_type, req_id) = if let Some(bid) = input.actor.strip_prefix("bot:") {
+                            ("bot", bid)
+                        } else {
+                            ("admin", input.actor.as_str())
+                        };
+                        tx.execute(
+                            "INSERT INTO connections (id, bot_a_id, bot_b_id, requested_by_type, requested_by_id, purpose, scopes, trust_level, status, approved_a_at, approved_b_at, conversation_id, expires_at, resolved_at, resolved_by, created_at, updated_at)
+                             VALUES (?1, ?2, ?3, ?4, ?5, 'paired via approver', ?6, ?7, 'active', ?8, ?8, ?9, ?8, ?8, ?10, ?8, ?8)",
+                            params![
+                                input.new_connection_id,
+                                canon_a,
+                                canon_b,
+                                req_type,
+                                req_id,
+                                scopes_json,
+                                input.trust_level,
+                                now,
+                                input.new_conversation_id,
+                                input.actor
+                            ],
+                        )
+                        .map_err(db_err)?;
+                        created_conn = fetch_connection_tx(&tx, &input.new_connection_id)?;
+                        conn_id_opt = Some(input.new_connection_id.clone());
+                        conv_id_opt = Some(input.new_conversation_id.clone());
+                    }
+                }
+            }
+
             tx.execute(
                 "UPDATE pairing_requests
-                 SET status = 'approved', trust_level = ?1, approved_bot_id = ?2, resolved_at = ?3, resolved_by = ?4
-                 WHERE id = ?5 AND status = 'pending'",
-                params![trust_level, bot_id, now, actor, rec.id],
+                 SET status = 'approved', trust_level = ?1, scopes = ?2, approved_bot_id = ?3, connection_id = ?4, conversation_id = ?5, resolved_at = ?6, resolved_by = ?7
+                 WHERE id = ?8 AND status = 'pending'",
+                params![
+                    input.trust_level,
+                    scopes_json,
+                    input.bot_id,
+                    conn_id_opt,
+                    conv_id_opt,
+                    now,
+                    input.actor,
+                    rec.id
+                ],
             )
             .map_err(db_err)?;
             rec.status = "approved".to_string();
-            rec.trust_level = Some(trust_level);
-            rec.approved_bot_id = Some(bot_id.clone());
+            rec.trust_level = Some(input.trust_level);
+            rec.scopes = Some(input.scopes);
+            rec.approved_bot_id = Some(input.bot_id.clone());
+            rec.connection_id = conn_id_opt;
+            rec.conversation_id = conv_id_opt;
             rec.resolved_at = Some(now);
-            rec.resolved_by = Some(actor);
+            rec.resolved_by = Some(input.actor);
             let bot = tx
                 .query_row(
                     &format!("{SELECT_BOT} WHERE id = ?1"),
-                    params![bot_id],
+                    params![input.bot_id],
                     row_bot,
                 )
                 .map_err(db_err)?;
             tx.commit().map_err(db_err)?;
-            Ok((rec, bot))
+            Ok(ApprovePairingOutcome {
+                pairing: rec,
+                bot,
+                connection: created_conn,
+            })
         })
         .await
     }

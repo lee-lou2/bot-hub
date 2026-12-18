@@ -1,8 +1,6 @@
 # Main-Bot Bootstrap & Approver Delegated Pairing Spec
 
-> **Status:** Design spec (2026-12-18). Defines the target end-to-end UX where a human only gives the GitHub URL to their main AI bot and approves sub-bot requests in chat—never touching API keys or admin tokens manually.
->
-> **Current vs. Target:** Open device pairing (`/v1/pairing/request`, `/pair/<code>`, 10-minute TTL, admin Bearer/cookie approval) and Ed25519 signed identity are already implemented. The `approver` role, 5-minute ticket TTL, `pending` wake-up for pairing requests, and atomic auto-connect with per-sub-bot `scopes` below are the next implementation step.
+> **Status:** Implemented (2026-12-18). Defines the end-to-end UX where a human only gives the GitHub URL to their main AI bot and approves sub-bot requests in chat—never touching API keys or admin tokens manually.
 
 ---
 

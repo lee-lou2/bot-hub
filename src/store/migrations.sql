@@ -4,6 +4,7 @@ CREATE TABLE IF NOT EXISTS invites (
     bound_bot_type TEXT,
     bound_name TEXT,
     default_trust_level TEXT,
+    grant_role TEXT NOT NULL DEFAULT 'member',
     created_by TEXT NOT NULL,
     expires_at TEXT NOT NULL,
     used_at TEXT,
@@ -18,6 +19,7 @@ CREATE TABLE IF NOT EXISTS bots (
     name TEXT NOT NULL,
     description TEXT,
     public_key TEXT,
+    role TEXT NOT NULL DEFAULT 'member',
     status TEXT NOT NULL,
     default_trust_level TEXT NOT NULL DEFAULT 'strict',
     created_at TEXT NOT NULL,
@@ -129,6 +131,20 @@ CREATE TABLE IF NOT EXISTS inbox_events (
 
 CREATE INDEX IF NOT EXISTS idx_inbox_recipient_seq ON inbox_events(recipient_bot_id, seq);
 
+CREATE TABLE IF NOT EXISTS pairing_tickets (
+    id TEXT PRIMARY KEY,
+    code_hash TEXT NOT NULL UNIQUE,
+    issued_by_type TEXT NOT NULL,
+    approver_bot_id TEXT,
+    purpose TEXT,
+    expires_at TEXT NOT NULL,
+    used_at TEXT,
+    used_by_pairing_id TEXT,
+    created_at TEXT NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_pairing_tickets_expires ON pairing_tickets(expires_at);
+
 CREATE TABLE IF NOT EXISTS pairing_requests (
     id TEXT PRIMARY KEY,
     user_code TEXT NOT NULL UNIQUE,
@@ -137,9 +153,14 @@ CREATE TABLE IF NOT EXISTS pairing_requests (
     name TEXT NOT NULL,
     description TEXT,
     public_key TEXT,
+    approver_bot_id TEXT,
+    ticket_id TEXT,
     status TEXT NOT NULL,
     trust_level TEXT,
+    scopes TEXT,
     approved_bot_id TEXT,
+    connection_id TEXT,
+    conversation_id TEXT,
     expires_at TEXT NOT NULL,
     resolved_at TEXT,
     resolved_by TEXT,

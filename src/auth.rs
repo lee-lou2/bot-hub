@@ -14,7 +14,7 @@ use axum::{
 use crate::{
     crypto::{constant_time_eq_sha256, sha256_bytes_hex, sha256_hex, verify_ed25519_signature},
     error::{AppError, AppResult},
-    models::{is_expired, BotRecord, DEFAULT_BOT_SCOPE},
+    models::{is_expired, BotRecord, DEFAULT_BOT_SCOPE, ROLE_APPROVER},
     state::AppState,
 };
 
@@ -30,6 +30,14 @@ pub struct AdminAuth;
 #[derive(Debug, Clone)]
 pub struct AdminOrSessionAuth {
     pub actor: String,
+}
+
+/// Authenticated admin (Bearer or session cookie) OR an active bot with `role == "approver"`.
+#[derive(Debug, Clone)]
+pub struct ApproverOrAdminAuth {
+    pub actor: String,
+    pub approver_bot_id: Option<String>,
+    pub is_admin: bool,
 }
 
 /// Verified Ed25519 bot identity attached by [`ed25519_auth_middleware`].
@@ -165,6 +173,71 @@ impl FromRequestParts<AppState> for AdminOrSessionAuth {
         Err(AppError::unauthorized(
             "missing_admin_auth",
             "admin Bearer token or active admin session cookie is required",
+        ))
+    }
+}
+
+impl FromRequestParts<AppState> for ApproverOrAdminAuth {
+    type Rejection = AppError;
+
+    async fn from_request_parts(
+        parts: &mut Parts,
+        state: &AppState,
+    ) -> Result<Self, Self::Rejection> {
+        if let Some(token) = extract_bearer(&parts.headers) {
+            if constant_time_eq_sha256(token, &state.config.admin_token) {
+                return Ok(ApproverOrAdminAuth {
+                    actor: "admin:bearer".to_string(),
+                    approver_bot_id: None,
+                    is_admin: true,
+                });
+            }
+            let bot_auth = authenticate_bot(parts, state).await?;
+            if bot_auth.bot.role != ROLE_APPROVER {
+                return Err(AppError::forbidden(
+                    "approver_required",
+                    "bot does not have the 'approver' role",
+                ));
+            }
+            return Ok(ApproverOrAdminAuth {
+                actor: format!("bot:{}", bot_auth.bot.id),
+                approver_bot_id: Some(bot_auth.bot.id),
+                is_admin: false,
+            });
+        }
+        if parts.extensions.get::<VerifiedBotSignature>().is_some() {
+            let bot_auth = authenticate_bot(parts, state).await?;
+            if bot_auth.bot.role != ROLE_APPROVER {
+                return Err(AppError::forbidden(
+                    "approver_required",
+                    "bot does not have the 'approver' role",
+                ));
+            }
+            return Ok(ApproverOrAdminAuth {
+                actor: format!("bot:{}", bot_auth.bot.id),
+                approver_bot_id: Some(bot_auth.bot.id),
+                is_admin: false,
+            });
+        }
+        if let Ok(admin_sess) = AdminOrSessionAuth::from_request_parts(parts, state).await {
+            return Ok(ApproverOrAdminAuth {
+                actor: admin_sess.actor,
+                approver_bot_id: None,
+                is_admin: true,
+            });
+        }
+        // Re-check CSRF error explicitly when a valid session cookie is present without CSRF header.
+        if let Some(raw_session) = extract_cookie(&parts.headers, ADMIN_SESSION_COOKIE) {
+            if state.admin_sessions.validate(&sha256_hex(&raw_session)) {
+                return Err(AppError::forbidden(
+                    "missing_csrf_header",
+                    "include header 'X-Bot-Hub-Action: 1' for session-authenticated actions",
+                ));
+            }
+        }
+        Err(AppError::unauthorized(
+            "missing_approver_auth",
+            "admin token, admin session cookie, or approver bot credential is required",
         ))
     }
 }

@@ -31,11 +31,12 @@ When your owner hands you this repository URL and says *"Deploy this and set you
    - Issue a one-time invite via `POST /v1/admin/invites` (`{"bot_type":"<your-type>","name":"<your-name>","default_trust_level":"trusted"}`).
    - Register yourself via `POST /v1/bots/register` (optionally with an Ed25519 `public_key` for keyless auth, or save the returned `api_key` once with mode `0600`).
    - Save your `bot_id` and hub URL.
-   - *(Once the `approver` role in `docs/approver-pairing-spec.md` is implemented: promote yourself via `POST /v1/admin/bots/{id}/role` `{"role":"approver"}` and move `BOT_HUB_ADMIN_TOKEN` out of active use.)*
+   - Promote yourself to `approver` via `POST /v1/admin/bots/{your_bot_id}/role` `{"role":"approver"}` (or pass `"role":"approver"` when creating your bootstrap invite), then move `BOT_HUB_ADMIN_TOKEN` out of active use.
 4. **Connect sub-bots & watch `/pending`**:
-   - Poll `GET /v1/bots/{your_bot_id}/pending` (no auth required) on a lightweight schedule. When it returns `{"pending": true}`, read `GET /v1/inbox` and `GET /v1/connections?status=pending`.
-   - **Today**: tell the owner/sub-bot to use `POST /v1/pairing/request` (approve via `/pair/<code>` with `trust_level`) or issue a one-time invite with `connect_to_bot_id` and paste the short `share_text`.
-   - **Target UX (`docs/approver-pairing-spec.md`)**: mint a 5-minute code via `POST /v1/pairing/tickets`, send the short `share_prompt` to the owner, wake up when `pairing.requested` arrives via `/pending`, **always ask the owner** to confirm the sub-bot's name + `trust_level` + `scopes`, and then approve to auto-connect.
+   - Call `POST /v1/pairing/tickets` to mint a **5-minute** single-use pairing code and hand the short `share_prompt` to your owner.
+   - Poll `GET /v1/bots/{your_bot_id}/pending` (no auth required) on a lightweight schedule. When a sub-bot submits the code, `/pending` returns `{"pending": true}`.
+   - Read `GET /v1/inbox` and `GET /v1/pairing/pending`, **always ask your owner** to confirm the sub-bot's `name` and `bot_type` and pick `trust_level` (`strict`|`trusted`|`open`) and `scopes` (`messages:read`, `messages:send`).
+   - Call `POST /v1/pairing/{id}/approve` with `{"trust_level":"...","scopes":[...],"connect_to_approver":true}` (creates the sub-bot and opens an encrypted conversation immediately; you never see its `api_key`).
 
 ## Commands
 

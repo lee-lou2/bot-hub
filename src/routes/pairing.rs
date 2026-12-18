@@ -26,7 +26,8 @@ use uuid::Uuid;
 
 use crate::{
     auth::{
-        extract_bearer, extract_cookie, resolve_client_ip, AdminOrSessionAuth, ADMIN_SESSION_COOKIE,
+        extract_bearer, extract_cookie, resolve_client_ip, AdminOrSessionAuth, ApproverOrAdminAuth,
+        ADMIN_SESSION_COOKIE,
     },
     config::HubMode,
     crypto::{
@@ -35,15 +36,17 @@ use crate::{
     },
     error::{AppError, AppJson, AppResult},
     models::{
-        validate_bot_type, validate_description, validate_name, validate_trust_level, NewAuditLog,
-        PairingRequestRecord, DEFAULT_BOT_SCOPE, TRUST_STRICT,
+        validate_bot_type, validate_connection_scopes, validate_description, validate_name,
+        validate_trust_level, NewAuditLog, PairingRequestRecord, DEFAULT_BOT_SCOPE, TRUST_STRICT,
     },
     routes::{guide::resolve_base_url, private},
     state::{AdminSessionStore, AppState},
-    store::CreatePairingRequestInput,
+    store::{ApprovePairingInput, CreatePairingRequestInput, CreatePairingTicketInput},
 };
 
-const PAIRING_TTL_SECS: i64 = 600; // 10 minutes
+const PAIRING_TTL_SECS: i64 = 300; // 5 minutes
+const TICKET_MIN_TTL_SECS: i64 = 60;
+const TICKET_MAX_TTL_SECS: i64 = 300; // 5 minutes max
 const PAIRING_POLL_INTERVAL_SECS: u64 = 3;
 const LOCKOUT_MAX_IP: u32 = 5;
 const LOCKOUT_MAX_GLOBAL: u32 = 20;
@@ -72,12 +75,137 @@ fn pairing_public_view(rec: &PairingRequestRecord) -> serde_json::Value {
         "description": rec.description,
         "has_public_key": rec.public_key.is_some(),
         "public_key": rec.public_key,
+        "approver_bot_id": rec.approver_bot_id,
+        "ticket_id": rec.ticket_id,
         "status": rec.status,
         "trust_level": rec.trust_level,
+        "scopes": rec.scopes,
+        "connection_id": rec.connection_id,
+        "conversation_id": rec.conversation_id,
         "expires_at": rec.expires_at,
         "resolved_at": rec.resolved_at,
         "created_at": rec.created_at,
     })
+}
+
+#[derive(Deserialize, Default)]
+pub struct CreateTicketReq {
+    pub purpose: Option<String>,
+    pub ttl_secs: Option<i64>,
+    pub approver_bot_id: Option<String>,
+}
+
+pub async fn create_pairing_ticket(
+    auth: ApproverOrAdminAuth,
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    body: Option<Json<CreateTicketReq>>,
+) -> AppResult<(StatusCode, Json<serde_json::Value>)> {
+    let req = body.map(|Json(r)| r).unwrap_or_default();
+    let purpose = validate_description(req.purpose.as_deref())?;
+    let ttl_secs = req
+        .ttl_secs
+        .unwrap_or(TICKET_MAX_TTL_SECS)
+        .clamp(TICKET_MIN_TTL_SECS, TICKET_MAX_TTL_SECS);
+    let approver_bot_id =
+        if auth.is_admin {
+            let target = req
+                .approver_bot_id
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string);
+            if let Some(ref bid) = target {
+                state.store.get_bot(bid).await?.ok_or_else(|| {
+                    AppError::not_found("bot_not_found", "approver_bot_id not found")
+                })?;
+            }
+            target
+        } else {
+            auth.approver_bot_id.clone()
+        };
+
+    let expires_at = (chrono::Utc::now() + chrono::Duration::seconds(ttl_secs))
+        .to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
+    let ticket_id = format!("ptk_{}", Uuid::new_v4());
+    let issued_by_type = if auth.is_admin { "admin" } else { "bot" }.to_string();
+
+    let mut created = None;
+    let mut raw_code = String::new();
+    for _ in 0..5 {
+        let candidate = generate_user_code();
+        match state
+            .store
+            .create_pairing_ticket(CreatePairingTicketInput {
+                id: ticket_id.clone(),
+                code_hash: sha256_hex(&candidate),
+                issued_by_type: issued_by_type.clone(),
+                approver_bot_id: approver_bot_id.clone(),
+                purpose: purpose.clone(),
+                expires_at: expires_at.clone(),
+            })
+            .await
+        {
+            Ok(rec) => {
+                raw_code = candidate;
+                created = Some(rec);
+                break;
+            }
+            Err(AppError::Api {
+                code: "code_collision",
+                ..
+            }) => continue,
+            Err(err) => return Err(err),
+        }
+    }
+    let rec = created.ok_or_else(|| AppError::internal("failed to allocate unique ticket code"))?;
+
+    state
+        .record_audit(NewAuditLog {
+            actor_type: issued_by_type,
+            actor_id: Some(auth.actor),
+            action: "pairing.ticket_issued".to_string(),
+            target_type: Some("pairing_ticket".to_string()),
+            target_id: Some(rec.id.clone()),
+            detail: Some(json!({
+                "approver_bot_id": rec.approver_bot_id,
+                "ttl_secs": ttl_secs,
+                "expires_at": rec.expires_at,
+            })),
+        })
+        .await;
+
+    let base = resolve_base_url(&state.config, &headers);
+    let mins = (ttl_secs / 60).max(1);
+    let share_prompt = format!(
+        "Read {base}/llms.txt and pair yourself via POST {base}/v1/pairing/request with code {raw_code} (expires in {mins} min)."
+    );
+
+    Ok((
+        StatusCode::CREATED,
+        Json(json!({
+            "ticket_id": rec.id,
+            "code": raw_code,
+            "approver_bot_id": rec.approver_bot_id,
+            "ttl_secs": ttl_secs,
+            "expires_at": rec.expires_at,
+            "share_prompt": share_prompt,
+        })),
+    ))
+}
+
+pub async fn list_pending_pairings(
+    auth: ApproverOrAdminAuth,
+    State(state): State<AppState>,
+) -> AppResult<Json<serde_json::Value>> {
+    let filter = if auth.is_admin {
+        None
+    } else {
+        auth.approver_bot_id.as_deref()
+    };
+    let rows = state.store.list_pending_pairing_requests(filter).await?;
+    let items: Vec<_> = rows.iter().map(pairing_public_view).collect();
+    Ok(Json(json!({ "pairings": items })))
 }
 
 #[derive(Deserialize)]
@@ -86,6 +214,7 @@ pub struct RequestPairingReq {
     pub name: String,
     pub description: Option<String>,
     pub public_key: Option<String>,
+    pub code: Option<String>,
 }
 
 #[derive(Serialize)]
@@ -107,8 +236,9 @@ pub async fn request_pairing(
     AppJson(req): AppJson<RequestPairingReq>,
 ) -> AppResult<(StatusCode, Json<RequestPairingResp>)> {
     let ip = client_ip_from(&state, &headers, ci.as_ref());
+    let lock_key = format!("pair_req:{ip}");
     state.pairing_lockout.check(
-        &format!("pair_req:{ip}"),
+        &lock_key,
         LOCKOUT_MAX_IP,
         LOCKOUT_MAX_GLOBAL,
         LOCKOUT_WINDOW_SECS,
@@ -124,6 +254,12 @@ pub async fn request_pairing(
         .filter(|s| !s.is_empty())
         .map(normalize_ed25519_public_key)
         .transpose()?;
+    let ticket_code_hash = req
+        .code
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(sha256_hex);
 
     let pairing_id = format!("pair_{}", Uuid::new_v4());
     let pairing_secret = generate_token("bhp");
@@ -145,6 +281,7 @@ pub async fn request_pairing(
                 name: name.clone(),
                 description: description.clone(),
                 public_key: public_key.clone(),
+                ticket_code_hash: ticket_code_hash.clone(),
                 expires_at: expires_at.clone(),
             })
             .await
@@ -160,6 +297,17 @@ pub async fn request_pairing(
                 last_err = Some("code_collision");
                 continue;
             }
+            Err(
+                err @ AppError::Api {
+                    code: "invalid_pairing_ticket",
+                    ..
+                },
+            ) => {
+                state
+                    .pairing_lockout
+                    .record_failure(&lock_key, LOCKOUT_WINDOW_SECS);
+                return Err(err);
+            }
             Err(err) => return Err(err),
         }
     }
@@ -169,6 +317,30 @@ pub async fn request_pairing(
             last_err
         ))
     })?;
+    if ticket_code_hash.is_some() {
+        state.pairing_lockout.clear(&lock_key);
+    }
+
+    // Notify the approver bot via inbox_events (never include pairing_secret or user_code).
+    if let Some(ref main_id) = rec.approver_bot_id {
+        let _ = state
+            .store
+            .push_inbox_event(
+                main_id,
+                "pairing.requested",
+                &rec.id,
+                None,
+                &json!({
+                    "pairing_id": rec.id,
+                    "bot_type": rec.bot_type,
+                    "name": rec.name,
+                    "description": rec.description,
+                    "has_public_key": rec.public_key.is_some(),
+                    "expires_at": rec.expires_at,
+                }),
+            )
+            .await;
+    }
 
     state
         .record_audit(NewAuditLog {
@@ -181,6 +353,8 @@ pub async fn request_pairing(
                 "bot_type": rec.bot_type,
                 "name": rec.name,
                 "has_public_key": rec.public_key.is_some(),
+                "ticket_id": rec.ticket_id,
+                "approver_bot_id": rec.approver_bot_id,
                 "expires_at": rec.expires_at,
             })),
         })
@@ -336,6 +510,9 @@ pub async fn pairing_status(
                 "key_prefix": prefix,
                 "public_key": outcome.bot.public_key,
                 "scopes": scopes,
+                "connection_scopes": outcome.pairing.scopes,
+                "connection_id": outcome.pairing.connection_id,
+                "conversation_id": outcome.pairing.conversation_id,
             })))
         }
         other => Err(AppError::internal(format!(
@@ -437,7 +614,7 @@ pub struct LookupPairingQuery {
 }
 
 pub async fn lookup_pairing(
-    _auth: AdminOrSessionAuth,
+    auth: ApproverOrAdminAuth,
     State(state): State<AppState>,
     headers: HeaderMap,
     ci: Option<Extension<ConnectInfo<SocketAddr>>>,
@@ -471,6 +648,15 @@ pub async fn lookup_pairing(
             "pairing request not found",
         ));
     };
+    if !auth.is_admin && rec.approver_bot_id != auth.approver_bot_id {
+        state
+            .pairing_lockout
+            .record_failure(&lock_key, LOCKOUT_WINDOW_SECS);
+        return Err(AppError::not_found(
+            "pairing_not_found",
+            "pairing request not found",
+        ));
+    }
     state.pairing_lockout.clear(&lock_key);
     Ok(Json(json!({ "pairing": pairing_public_view(&rec) })))
 }
@@ -478,58 +664,114 @@ pub async fn lookup_pairing(
 #[derive(Deserialize, Default)]
 pub struct ApprovePairingReq {
     pub trust_level: Option<String>,
+    pub scopes: Option<Vec<String>>,
+    pub connect_to_approver: Option<bool>,
 }
 
 pub async fn approve_pairing(
-    auth: AdminOrSessionAuth,
+    auth: ApproverOrAdminAuth,
     State(state): State<AppState>,
     Path(id): Path<String>,
     body: Option<Json<ApprovePairingReq>>,
 ) -> AppResult<Json<serde_json::Value>> {
+    let existing = state
+        .store
+        .get_pairing_request(&id)
+        .await?
+        .ok_or_else(|| AppError::not_found("pairing_not_found", "pairing request not found"))?;
+    if !auth.is_admin && existing.approver_bot_id != auth.approver_bot_id {
+        return Err(AppError::forbidden(
+            "not_pairing_approver",
+            "only the assigned approver bot or an admin can approve this pairing request",
+        ));
+    }
+
     let req = body.map(|Json(r)| r).unwrap_or_default();
     let trust_level = match req.trust_level.as_deref() {
         Some(raw) => validate_trust_level(raw)?,
         None => TRUST_STRICT.to_string(),
     };
+    let scopes = validate_connection_scopes(req.scopes)?;
+    let connect_to_approver = req.connect_to_approver.unwrap_or(true);
+    let new_connection_id = format!("conn_{}", Uuid::new_v4());
+    let new_conversation_id = format!("conv_{}", Uuid::new_v4());
+    let wrapped_dek = if connect_to_approver && existing.approver_bot_id.is_some() {
+        Some(
+            state
+                .key_master()
+                .generate_wrapped_dek(&new_conversation_id)?,
+        )
+    } else {
+        None
+    };
+
     let bot_id = format!("bot_{}", Uuid::new_v4());
-    let (pairing, bot) = state
+    let outcome = state
         .store
-        .approve_pairing_request(&id, &bot_id, &trust_level, &auth.actor)
+        .approve_pairing_request(ApprovePairingInput {
+            id,
+            bot_id,
+            trust_level,
+            scopes: scopes.clone(),
+            connect_to_approver,
+            new_connection_id,
+            new_conversation_id,
+            wrapped_dek,
+            actor: auth.actor.clone(),
+        })
         .await?;
 
+    let actor_type = if auth.is_admin { "admin" } else { "bot" }.to_string();
     state
         .record_audit(NewAuditLog {
-            actor_type: "admin".to_string(),
+            actor_type,
             actor_id: Some(auth.actor),
             action: "pairing.approved".to_string(),
             target_type: Some("pairing_request".to_string()),
-            target_id: Some(pairing.id.clone()),
+            target_id: Some(outcome.pairing.id.clone()),
             detail: Some(json!({
-                "bot_id": bot.id,
-                "bot_type": bot.bot_type,
-                "name": bot.name,
-                "trust_level": bot.default_trust_level,
-                "has_public_key": bot.public_key.is_some(),
+                "bot_id": outcome.bot.id,
+                "bot_type": outcome.bot.bot_type,
+                "name": outcome.bot.name,
+                "trust_level": outcome.bot.default_trust_level,
+                "scopes": scopes,
+                "connection_id": outcome.pairing.connection_id,
+                "conversation_id": outcome.pairing.conversation_id,
+                "has_public_key": outcome.bot.public_key.is_some(),
             })),
         })
         .await;
 
     // Never return api_key here; the bot claims it directly once via GET /v1/pairing/{id}/status.
     Ok(Json(json!({
-        "pairing": pairing_public_view(&pairing),
-        "bot": bot,
+        "pairing": pairing_public_view(&outcome.pairing),
+        "bot": outcome.bot,
+        "connection": outcome.connection,
+        "conversation_id": outcome.pairing.conversation_id,
     })))
 }
 
 pub async fn reject_pairing(
-    auth: AdminOrSessionAuth,
+    auth: ApproverOrAdminAuth,
     State(state): State<AppState>,
     Path(id): Path<String>,
 ) -> AppResult<Json<serde_json::Value>> {
+    let existing = state
+        .store
+        .get_pairing_request(&id)
+        .await?
+        .ok_or_else(|| AppError::not_found("pairing_not_found", "pairing request not found"))?;
+    if !auth.is_admin && existing.approver_bot_id != auth.approver_bot_id {
+        return Err(AppError::forbidden(
+            "not_pairing_approver",
+            "only the assigned approver bot or an admin can reject this pairing request",
+        ));
+    }
     let pairing = state.store.reject_pairing_request(&id, &auth.actor).await?;
+    let actor_type = if auth.is_admin { "admin" } else { "bot" }.to_string();
     state
         .record_audit(NewAuditLog {
-            actor_type: "admin".to_string(),
+            actor_type,
             actor_id: Some(auth.actor),
             action: "pairing.rejected".to_string(),
             target_type: Some("pairing_request".to_string()),

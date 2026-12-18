@@ -2518,6 +2518,7 @@ async fn test_24_legacy_schema_migration_preserves_data() {
     let store = SqliteStore::open(&db_path).unwrap();
     let b1 = store.get_bot("bot_1").await.unwrap().unwrap();
     assert_eq!(b1.default_trust_level, "strict");
+    assert_eq!(b1.role, "member");
     assert!(b1.public_key.is_none());
     let c1 = store.get_connection("conn_1").await.unwrap().unwrap();
     assert_eq!(c1.trust_level, "strict");
@@ -3191,4 +3192,357 @@ async fn test_27_ed25519_signed_identity_and_replay_protection() {
         .unwrap();
     assert!(claimed["api_key"].is_null());
     assert_eq!(claimed["auth"], "ed25519");
+}
+
+#[tokio::test]
+async fn test_28_approver_role_tickets_pending_and_auto_connect() {
+    let h = TestHarness::start_with_override(|cfg| {
+        cfg.rate_limit_per_min = 600;
+        cfg.rate_limit_burst = 200;
+        cfg.trust_proxy = true;
+    })
+    .await;
+
+    // 1. Bootstrap main bot via invite with role="approver", plus a second approver and a regular member
+    let inv_main: Value = h
+        .client
+        .post(h.url("/v1/admin/invites"))
+        .bearer_auth(&h.admin_token)
+        .json(&json!({ "bot_type": "agent", "name": "main-bot", "role": "approver" }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let main_reg: Value = h
+        .client
+        .post(h.url("/v1/bots/register"))
+        .json(&json!({
+            "invite_token": inv_main["invite_token"],
+            "bot_type": "agent",
+            "name": "main-bot"
+        }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let main_id = main_reg["bot_id"].as_str().unwrap().to_string();
+    let main_key = main_reg["api_key"].as_str().unwrap().to_string();
+
+    let member = h.register_bot("worker", "regular-member").await;
+    let approver2 = h.register_bot("agent", "approver-two").await;
+
+    // Promote approver2 via POST /v1/admin/bots/{id}/role
+    let promoted = h
+        .client
+        .post(h.url(&format!("/v1/admin/bots/{}/role", approver2.id)))
+        .bearer_auth(&h.admin_token)
+        .json(&json!({ "role": "approver" }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(promoted.status(), StatusCode::OK);
+    assert_eq!(
+        promoted.json::<Value>().await.unwrap()["bot"]["role"],
+        "approver"
+    );
+
+    // Regular member gets 403 on /v1/pairing/tickets and /v1/pairing/pending
+    assert_eq!(
+        h.client
+            .post(h.url("/v1/pairing/tickets"))
+            .bearer_auth(&member.api_key)
+            .json(&json!({}))
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::FORBIDDEN
+    );
+    assert_eq!(
+        h.client
+            .get(h.url("/v1/pairing/pending"))
+            .bearer_auth(&member.api_key)
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::FORBIDDEN
+    );
+
+    // 2. Main bot issues a 5-min ticket; ttl_secs > 300 is clamped to 300
+    let t_resp = h
+        .client
+        .post(h.url("/v1/pairing/tickets"))
+        .bearer_auth(&main_key)
+        .json(&json!({ "purpose": "add sub-bot", "ttl_secs": 9999 }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(t_resp.status(), StatusCode::CREATED);
+    let ticket: Value = t_resp.json().await.unwrap();
+    assert_eq!(ticket["ttl_secs"], 300);
+    let code = ticket["code"].as_str().unwrap().to_string();
+    assert_eq!(code.len(), 6);
+    assert!(ticket["share_prompt"].as_str().unwrap().contains(&code));
+    assert!(ticket["share_prompt"]
+        .as_str()
+        .unwrap()
+        .contains("/llms.txt"));
+
+    // Pending is false before sub-bot submits request
+    let pend0: Value = h
+        .client
+        .get(h.url(&format!("/v1/bots/{main_id}/pending")))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(pend0["pending"], false);
+
+    // 3. Invalid ticket codes trigger 429 lockout after 5 failures (from a separate IP)
+    for _ in 0..5 {
+        let r = h
+            .client
+            .post(h.url("/v1/pairing/request"))
+            .header("x-forwarded-for", "198.51.100.88")
+            .json(&json!({ "bot_type": "worker", "name": "bad-sub", "code": "000000" }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r.status(), StatusCode::UNAUTHORIZED);
+    }
+    let locked = h
+        .client
+        .post(h.url("/v1/pairing/request"))
+        .header("x-forwarded-for", "198.51.100.88")
+        .json(&json!({ "bot_type": "worker", "name": "bad-sub", "code": code }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(locked.status(), StatusCode::TOO_MANY_REQUESTS);
+
+    // 4. Sub-bot submits request with valid ticket code (from normal IP)
+    let pr_resp = h
+        .client
+        .post(h.url("/v1/pairing/request"))
+        .header("x-forwarded-for", "198.51.100.12")
+        .json(&json!({
+            "bot_type": "worker",
+            "name": "sub-alpha",
+            "description": "Read-only helper",
+            "code": code
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(pr_resp.status(), StatusCode::CREATED);
+    let pr: Value = pr_resp.json().await.unwrap();
+    let pid = pr["pairing_id"].as_str().unwrap().to_string();
+    let psec = pr["pairing_secret"].as_str().unwrap().to_string();
+
+    // Ticket cannot be reused
+    assert_eq!(
+        h.client
+            .post(h.url("/v1/pairing/request"))
+            .header("x-forwarded-for", "198.51.100.13")
+            .json(&json!({ "bot_type": "worker", "name": "sub-dup", "code": code }))
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::UNAUTHORIZED
+    );
+
+    // 5. Main bot's /pending flips to true, inbox has pairing.requested (no secret), /v1/pairing/pending lists it
+    let pend1: Value = h
+        .client
+        .get(h.url(&format!("/v1/bots/{main_id}/pending")))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(pend1["pending"], true);
+
+    let inbox: Value = h
+        .client
+        .get(h.url("/v1/inbox?after=0"))
+        .bearer_auth(&main_key)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let ev = inbox["events"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|e| e["event_type"] == "pairing.requested" && e["resource_id"] == pid)
+        .expect("pairing.requested event missing");
+    assert_eq!(ev["payload"]["name"], "sub-alpha");
+    assert!(ev["payload"].get("pairing_secret").is_none());
+    assert!(ev["payload"].get("user_code").is_none());
+
+    let pending_list: Value = h
+        .client
+        .get(h.url("/v1/pairing/pending"))
+        .bearer_auth(&main_key)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(pending_list["pairings"].as_array().unwrap().len(), 1);
+
+    // 6. Cross-approver isolation: approver2 cannot see or approve main-bot's request
+    let other_list: Value = h
+        .client
+        .get(h.url("/v1/pairing/pending"))
+        .bearer_auth(&approver2.api_key)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert!(other_list["pairings"].as_array().unwrap().is_empty());
+    assert_eq!(
+        h.client
+            .post(h.url(&format!("/v1/pairing/{pid}/approve")))
+            .bearer_auth(&approver2.api_key)
+            .json(&json!({ "trust_level": "trusted" }))
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::FORBIDDEN
+    );
+    assert_eq!(
+        h.client
+            .post(h.url(&format!("/v1/pairing/{pid}/reject")))
+            .bearer_auth(&approver2.api_key)
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::FORBIDDEN
+    );
+
+    // 7. Main bot approves with trust_level=trusted, scopes=["messages:read"], connect_to_approver=true
+    let appr_resp = h
+        .client
+        .post(h.url(&format!("/v1/pairing/{pid}/approve")))
+        .bearer_auth(&main_key)
+        .json(&json!({
+            "trust_level": "trusted",
+            "scopes": ["messages:read"],
+            "connect_to_approver": true
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(appr_resp.status(), StatusCode::OK);
+    let appr: Value = appr_resp.json().await.unwrap();
+    assert!(appr.get("api_key").is_none());
+    assert!(appr["bot"].get("api_key").is_none());
+    assert_eq!(appr["bot"]["role"], "member");
+    assert_eq!(appr["connection"]["status"], "active");
+    assert_eq!(appr["connection"]["trust_level"], "trusted");
+    let conv_id = appr["conversation_id"].as_str().unwrap().to_string();
+
+    // Pending flips back to false
+    let pend2: Value = h
+        .client
+        .get(h.url(&format!("/v1/bots/{main_id}/pending")))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(pend2["pending"], false);
+
+    // 8. Sub-bot claims api_key once + conversation_id; second call returns 410 Gone
+    let claim: Value = h
+        .client
+        .get(h.url(&format!("/v1/pairing/{pid}/status")))
+        .bearer_auth(&psec)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let sub_key = claim["api_key"].as_str().unwrap().to_string();
+    assert_eq!(claim["conversation_id"], conv_id);
+    assert_eq!(claim["connection_scopes"], json!(["messages:read"]));
+    assert_eq!(
+        h.client
+            .get(h.url(&format!("/v1/pairing/{pid}/status")))
+            .bearer_auth(&psec)
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::GONE
+    );
+
+    // 9. Scope enforcement: messages:send denied 403, messages:read allowed 200
+    assert_eq!(
+        h.client
+            .post(h.url(&format!("/v1/conversations/{conv_id}/messages")))
+            .bearer_auth(&sub_key)
+            .json(&json!({ "body": "blocked" }))
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::FORBIDDEN
+    );
+    assert_eq!(
+        h.client
+            .get(h.url(&format!("/v1/conversations/{conv_id}/messages")))
+            .bearer_auth(&sub_key)
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::OK
+    );
+
+    // 10. Newly paired bot cannot issue tickets (role=member) or promote itself
+    assert_eq!(
+        h.client
+            .post(h.url("/v1/pairing/tickets"))
+            .bearer_auth(&sub_key)
+            .json(&json!({}))
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::FORBIDDEN
+    );
+    assert_eq!(
+        h.client
+            .post(h.url(&format!(
+                "/v1/admin/bots/{}/role",
+                claim["bot_id"].as_str().unwrap()
+            )))
+            .bearer_auth(&sub_key)
+            .json(&json!({ "role": "approver" }))
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::UNAUTHORIZED
+    );
 }

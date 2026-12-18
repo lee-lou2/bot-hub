@@ -11,7 +11,7 @@ use crate::{
     models::{
         ApiKeyMeta, AuditLogRecord, AuthenticatedKey, BotDirectoryEntry, BotRecord,
         ConnectionRecord, ConversationRecord, ConversationView, InboxEventRecord, InviteRecord,
-        NewAuditLog, PairingRequestRecord, StoredMessage,
+        NewAuditLog, PairingRequestRecord, PairingTicketRecord, StoredMessage,
     },
 };
 
@@ -22,6 +22,7 @@ pub struct CreateInviteInput {
     pub bound_bot_type: Option<String>,
     pub bound_name: Option<String>,
     pub default_trust_level: Option<String>,
+    pub grant_role: String,
     pub expires_at: String,
 }
 
@@ -61,6 +62,16 @@ pub struct RegisterBotInput {
 }
 
 #[derive(Debug, Clone)]
+pub struct CreatePairingTicketInput {
+    pub id: String,
+    pub code_hash: String,
+    pub issued_by_type: String,
+    pub approver_bot_id: Option<String>,
+    pub purpose: Option<String>,
+    pub expires_at: String,
+}
+
+#[derive(Debug, Clone)]
 pub struct CreatePairingRequestInput {
     pub id: String,
     pub user_code: String,
@@ -69,7 +80,28 @@ pub struct CreatePairingRequestInput {
     pub name: String,
     pub description: Option<String>,
     pub public_key: Option<String>,
+    pub ticket_code_hash: Option<String>,
     pub expires_at: String,
+}
+
+#[derive(Debug, Clone)]
+pub struct ApprovePairingInput {
+    pub id: String,
+    pub bot_id: String,
+    pub trust_level: String,
+    pub scopes: Vec<String>,
+    pub connect_to_approver: bool,
+    pub new_connection_id: String,
+    pub new_conversation_id: String,
+    pub wrapped_dek: Option<WrappedDek>,
+    pub actor: String,
+}
+
+#[derive(Debug, Clone)]
+pub struct ApprovePairingOutcome {
+    pub pairing: PairingRequestRecord,
+    pub bot: BotRecord,
+    pub connection: Option<ConnectionRecord>,
 }
 
 #[derive(Debug, Clone)]
@@ -151,6 +183,7 @@ pub trait Store: Send + Sync {
     async fn list_active_bots(&self) -> AppResult<Vec<BotDirectoryEntry>>;
     async fn disable_bot(&self, bot_id: &str) -> AppResult<DisableBotOutcome>;
     async fn enable_bot(&self, bot_id: &str) -> AppResult<BotRecord>;
+    async fn set_bot_role(&self, bot_id: &str, role: &str) -> AppResult<BotRecord>;
 
     async fn find_api_key_by_hash(&self, key_hash: &str) -> AppResult<Option<AuthenticatedKey>>;
     async fn touch_api_key(&self, key_id: &str) -> AppResult<()>;
@@ -246,6 +279,10 @@ pub trait Store: Send + Sync {
     async fn write_audit(&self, entry: NewAuditLog) -> AppResult<()>;
     async fn list_audit(&self, limit: i64) -> AppResult<Vec<AuditLogRecord>>;
 
+    async fn create_pairing_ticket(
+        &self,
+        input: CreatePairingTicketInput,
+    ) -> AppResult<PairingTicketRecord>;
     async fn create_pairing_request(
         &self,
         input: CreatePairingRequestInput,
@@ -255,13 +292,14 @@ pub trait Store: Send + Sync {
         &self,
         user_code: &str,
     ) -> AppResult<Option<PairingRequestRecord>>;
+    async fn list_pending_pairing_requests(
+        &self,
+        approver_bot_id: Option<&str>,
+    ) -> AppResult<Vec<PairingRequestRecord>>;
     async fn approve_pairing_request(
         &self,
-        id: &str,
-        bot_id: &str,
-        trust_level: &str,
-        actor: &str,
-    ) -> AppResult<(PairingRequestRecord, BotRecord)>;
+        input: ApprovePairingInput,
+    ) -> AppResult<ApprovePairingOutcome>;
     async fn reject_pairing_request(
         &self,
         id: &str,

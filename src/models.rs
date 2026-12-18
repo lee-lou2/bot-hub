@@ -12,6 +12,21 @@ pub const TRUST_STRICT: &str = "strict";
 pub const TRUST_TRUSTED: &str = "trusted";
 pub const TRUST_OPEN: &str = "open";
 
+pub const ROLE_MEMBER: &str = "member";
+pub const ROLE_APPROVER: &str = "approver";
+
+/// Validates a bot role (`member` or `approver`).
+pub fn validate_bot_role(raw: &str) -> AppResult<String> {
+    let s = raw.trim().to_ascii_lowercase();
+    match s.as_str() {
+        ROLE_MEMBER | ROLE_APPROVER => Ok(s),
+        _ => Err(AppError::bad_request(
+            "invalid_role",
+            "role must be one of: member, approver",
+        )),
+    }
+}
+
 /// Validates a connection/bot trust level (`strict`, `trusted`, or `open`).
 pub fn validate_trust_level(raw: &str) -> AppResult<String> {
     let s = raw.trim().to_ascii_lowercase();
@@ -170,6 +185,7 @@ pub struct InviteRecord {
     pub bound_bot_type: Option<String>,
     pub bound_name: Option<String>,
     pub default_trust_level: Option<String>,
+    pub grant_role: String,
     pub created_by: String,
     pub expires_at: String,
     pub used_at: Option<String>,
@@ -185,6 +201,7 @@ pub struct BotRecord {
     pub name: String,
     pub description: Option<String>,
     pub public_key: Option<String>,
+    pub role: String,
     pub status: String,
     pub default_trust_level: String,
     pub created_at: String,
@@ -365,6 +382,18 @@ pub struct InboxEventView {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PairingTicketRecord {
+    pub id: String,
+    pub issued_by_type: String,
+    pub approver_bot_id: Option<String>,
+    pub purpose: Option<String>,
+    pub expires_at: String,
+    pub used_at: Option<String>,
+    pub used_by_pairing_id: Option<String>,
+    pub created_at: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct PairingRequestRecord {
     pub id: String,
     pub user_code: String,
@@ -374,9 +403,14 @@ pub struct PairingRequestRecord {
     pub name: String,
     pub description: Option<String>,
     pub public_key: Option<String>,
+    pub approver_bot_id: Option<String>,
+    pub ticket_id: Option<String>,
     pub status: String,
     pub trust_level: Option<String>,
+    pub scopes: Option<Vec<String>>,
     pub approved_bot_id: Option<String>,
+    pub connection_id: Option<String>,
+    pub conversation_id: Option<String>,
     pub expires_at: String,
     pub resolved_at: Option<String>,
     pub resolved_by: Option<String>,

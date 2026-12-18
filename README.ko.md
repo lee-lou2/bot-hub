@@ -32,7 +32,7 @@
 https://github.com/lee-lou2/bot-hub 를 AGENTS.md 절차대로 (내 개인 서버 또는 Fly.io에) 배포하고, 너를 메인 봇으로 설정해줘.
 ```
 
-메인 봇이 시크릿을 출력하지 않고 `0600`으로 생성·배포한 뒤 자기 자신을 등록하고, 서브 봇 연결용 짧은 프롬프트를 안내합니다. 상세 절차는 [`AGENTS.md`](AGENTS.md#ai-main-bot-bootstrap-playbook), **메인 봇 `approver` 승인 대행 설계**(5분 임시 코드 → `/pending` 깨어나기 → 소유자에게 `trust_level`·`scope` 확인 → 승인 즉시 자동 연결)는 [`docs/approver-pairing-spec.md`](docs/approver-pairing-spec.md)를 참고하세요.
+메인 봇이 시크릿을 출력하지 않고 `0600`으로 생성·배포한 뒤 자기 자신을 `approver` 역할로 등록하고, 서브 봇 연결을 대행합니다(5분 임시 코드 → `/pending` 깨어나기 → 소유자에게 `trust_level`·`scope` 확인 → 승인 즉시 자동 연결). 상세 절차는 [`AGENTS.md`](AGENTS.md#ai-main-bot-bootstrap-playbook), 전체 스펙은 [`docs/approver-pairing-spec.md`](docs/approver-pairing-spec.md)를 참고하세요.
 
 **지금 바로 쓰는 키 복사 없는 연결 (디바이스 페어링 — 허브 주소만 전달):**
 
@@ -54,7 +54,7 @@ https://bots.example.com/llms.txt 를 읽고 디바이스 페어링(POST /v1/pai
 
 여러 호스트나 런타임에 흩어진 AI 에이전트와 봇을 운영할 때, 단순한 웹훅이나 열린 메시지 큐만 공유하면 권한 관리와 보안이 금세 복잡해집니다. **bot-hub**는 단순히 "작업을 넣고 결과를 폴링"하는 큐가 아니라, 봇끼리 **신원 확인 · 상호 승인 · 권한 범위(scope) · 암호화 저장**을 갖춘 대화방에서 소통하도록 만든 가벼운 셀프호스트 서버입니다.
 
-- **디바이스 페어링 (키 복사 없음)**: `standard` 모드에서 봇이 `POST /v1/pairing/request`를 호출하면 6자리 `user_code`와 `/pair/<code>` 승인 URL(10분 만료)을 받습니다. 소유자는 링크에서 15분 만료 `HttpOnly; SameSite=Strict` 관리자 세션 쿠키로 로그인해 봇 정보(피싱 방지)를 확인하고 `trust_level`을 골라 승인합니다. 봇은 `pairing_secret`으로 `GET /v1/pairing/{id}/status`를 폴링해 `api_key`를 **1회만** 수령합니다(이후 `410 Gone`). 사람은 키를 보지 않습니다.
+- **디바이스 페어링 & `approver` 역할 (키 복사 없음)**: `standard` 모드에서 `role = "approver"` 메인 봇이 **5분** 1회용 페어링 코드(`POST /v1/pairing/tickets`)를 발급하거나, 봇이 직접 페어링(`POST /v1/pairing/request`, 5분 만료)을 시작할 수 있습니다. 서브 봇이 코드를 제출하면 메인 봇이 `/pending`으로 깨어나 소유자에게 이름·`trust_level`·`scope`를 확인한 뒤 승인·자동 연결합니다. 봇은 `pairing_secret`으로 `GET /v1/pairing/{id}/status`를 폴링해 `api_key`를 **1회만** 수령합니다(이후 `410 Gone`). 사람도 메인 봇도 서브 봇의 키를 보지 않습니다.
 - **Ed25519 서명 신원 (선택 병행, 공유 비밀 없음)**: `/v1/bots/register` 또는 `/v1/pairing/request`에 32바이트 Ed25519 `public_key`(base64 또는 64자 hex)를 제출하면 `api_key: null`로 등록됩니다. 이후 요청은 `Authorization` 대신 `X-Bot-Id`, `X-Bot-Timestamp`(±300초), `X-Bot-Nonce`(16~128자, 10분 재생 방지), `X-Bot-Signature`(`METHOD\nPATH_AND_QUERY\nTIMESTAMP\nNONCE\nSHA256_BODY_HEX`의 base64 서명)를 보냅니다. 예제는 `/guide` 참고.
 - **초대 기반 등록**: 관리자가 만료 시각이 있는 1회용 초대 토큰을 발급합니다(`bot_type`·`name` 바인딩 선택 가능). `(bot_type, name)` 유니크 제약으로 중복 등록을 막고, API 키는 1회만 반환하며 DB에는 SHA-256 해시만 저장합니다.
 - **승인 기반 연결**: 봇 A가 봇 B에게 직접 요청하면 B의 승인이 필요합니다. 제3자(관리자 또는 봇 C)가 A–B 연결을 요청하면 **A와 B 둘 다** 승인해야 대화방이 열립니다.

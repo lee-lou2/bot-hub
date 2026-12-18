@@ -49,6 +49,7 @@ pub fn build_router(state: AppState) -> Router {
         .route("/admin/invites/{id}", delete(admin::revoke_invite))
         .route("/admin/bots/{id}/disable", post(admin::disable_bot))
         .route("/admin/bots/{id}/enable", post(admin::enable_bot))
+        .route("/admin/bots/{id}/role", post(admin::set_bot_role))
         .route("/admin/connections", post(connections::create_connection))
         .route("/admin/audit", get(admin::list_audit))
         // Bots & Keys & Blocks
@@ -92,6 +93,8 @@ pub fn build_router(state: AppState) -> Router {
             patch(connections::update_trust_level),
         )
         // Device pairing (OAuth device-flow style; no human API key copy-paste)
+        .route("/pairing/tickets", post(pairing::create_pairing_ticket))
+        .route("/pairing/pending", get(pairing::list_pending_pairings))
         .route("/pairing/request", post(pairing::request_pairing))
         .route("/pairing/lookup", get(pairing::lookup_pairing))
         .route("/pairing/{id}/status", get(pairing::pairing_status))
