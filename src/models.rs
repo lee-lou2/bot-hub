@@ -443,6 +443,11 @@ pub fn now_rfc3339() -> String {
     chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis, true)
 }
 
+pub fn expires_in_rfc3339(secs: i64) -> String {
+    (chrono::Utc::now() + chrono::Duration::seconds(secs))
+        .to_rfc3339_opts(chrono::SecondsFormat::Millis, true)
+}
+
 pub fn is_expired(rfc3339_ts: &str) -> bool {
     match chrono::DateTime::parse_from_rfc3339(rfc3339_ts) {
         Ok(dt) => dt.with_timezone(&chrono::Utc) <= chrono::Utc::now(),

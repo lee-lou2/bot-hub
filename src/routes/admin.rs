@@ -13,8 +13,8 @@ use crate::{
     error::{AppError, AppJson, AppResult},
     events::LiveEvent,
     models::{
-        validate_bot_role, validate_bot_type, validate_name, validate_trust_level, NewAuditLog,
-        ROLE_MEMBER,
+        expires_in_rfc3339, validate_bot_role, validate_bot_type, validate_name,
+        validate_trust_level, NewAuditLog, ROLE_MEMBER,
     },
     routes::guide::{percent_encode_component, resolve_base_url},
     state::AppState,
@@ -79,8 +79,7 @@ pub async fn create_invite(
             "expires_in_secs must be between 1 and 2592000",
         ));
     }
-    let expires_at = (chrono::Utc::now() + chrono::Duration::seconds(ttl))
-        .to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
+    let expires_at = expires_in_rfc3339(ttl);
     let invite_id = format!("inv_{}", Uuid::new_v4());
     let invite_token = generate_token("bhi");
     let token_hash = sha256_hex(&invite_token);

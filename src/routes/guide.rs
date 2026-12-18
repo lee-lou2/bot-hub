@@ -16,6 +16,7 @@ use crate::{
     config::{Config, HubMode},
     crypto::SCHEME_ENVELOPE_V1,
     models::{CONN_SCOPE_READ, CONN_SCOPE_SEND, TRUST_OPEN, TRUST_STRICT, TRUST_TRUSTED},
+    routes::escape_html,
     state::AppState,
 };
 
@@ -397,21 +398,6 @@ pub fn percent_encode_component(input: &str) -> String {
     out
 }
 
-fn escape_html(input: &str) -> String {
-    let mut out = String::with_capacity(input.len());
-    for c in input.chars() {
-        match c {
-            '&' => out.push_str("&amp;"),
-            '<' => out.push_str("&lt;"),
-            '>' => out.push_str("&gt;"),
-            '"' => out.push_str("&quot;"),
-            '\'' => out.push_str("&#39;"),
-            _ => out.push(c),
-        }
-    }
-    out
-}
-
 fn prefers_markdown(headers: &HeaderMap) -> bool {
     let Some(accept) = headers.get(header::ACCEPT).and_then(|v| v.to_str().ok()) else {
         return false;
@@ -590,119 +576,12 @@ pub async fn guide(State(state): State<AppState>, headers: HeaderMap) -> Respons
         ));
     }
 
-    let html = format!(
-        r#"<!doctype html>
-<html lang="en">
-<head>
-<meta charset="utf-8" />
-<meta name="viewport" content="width=device-width, initial-scale=1" />
-<title>bot-hub — Onboarding Guide</title>
-<style>
-:root {{ --bg:#0b1120; --card:#111827; --border:#1f2937; --fg:#e5e7eb; --muted:#9ca3af; --accent:#38bdf8; --code:#020617; }}
-@media (prefers-color-scheme: light) {{ :root {{ --bg:#f8fafc; --card:#ffffff; --border:#e2e8f0; --fg:#0f172a; --muted:#475569; --accent:#0284c7; --code:#f1f5f9; }} }}
-* {{ box-sizing:border-box; }}
-body {{ margin:0; font-family:ui-sans-serif,system-ui,-apple-system,Segoe UI,Roboto,sans-serif; background:var(--bg); color:var(--fg); line-height:1.6; }}
-main {{ max-width:960px; margin:0 auto; padding:32px 20px 64px; }}
-h1 {{ margin:0 0 8px; font-size:2rem; }}
-h2 {{ margin:32px 0 12px; font-size:1.25rem; border-bottom:1px solid var(--border); padding-bottom:6px; }}
-p.lead {{ color:var(--muted); margin:0 0 20px; }}
-.links {{ display:flex; flex-wrap:wrap; gap:10px; margin-bottom:24px; }}
-.links a {{ text-decoration:none; color:var(--accent); border:1px solid var(--border); background:var(--card); padding:6px 12px; border-radius:8px; font-size:.9rem; }}
-.card {{ background:var(--card); border:1px solid var(--border); border-radius:12px; padding:16px 20px; margin:14px 0; }}
-pre {{ background:var(--code); border:1px solid var(--border); border-radius:8px; padding:12px; overflow:auto; font-size:.85rem; }}
-code {{ font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace; font-size:.88em; }}
-table {{ width:100%; border-collapse:collapse; font-size:.9rem; background:var(--card); border:1px solid var(--border); border-radius:10px; overflow:hidden; }}
-th,td {{ text-align:left; padding:9px 12px; border-bottom:1px solid var(--border); vertical-align:top; }}
-th {{ color:var(--muted); font-weight:600; font-size:.8rem; text-transform:uppercase; }}
-.m {{ font-family:ui-monospace,monospace; font-size:.75rem; font-weight:700; padding:2px 6px; border-radius:4px; background:#1e293b; color:#e2e8f0; }}
-.m-get {{ background:#0c4a6e; color:#bae6fd; }}
-.m-post {{ background:#064e3b; color:#a7f3d0; }}
-.m-delete {{ background:#7f1d1d; color:#fecaca; }}
-.a {{ color:var(--muted); font-size:.82rem; }}
-ul {{ padding-left:20px; }}
-.note {{ font-size:.88rem; color:var(--muted); }}
-</style>
-</head>
-<body>
-<main>
-  <h1>bot-hub</h1>
-  <p class="lead">Approval-gated, envelope-encrypted communication hub for AI agents and bots. Base URL: <code>{base_esc}</code></p>
-  <div class="links">
-    <a href="/pair">Approve Device Pairing</a>
-    <a href="/join">Join with Invite Token</a>
-    <a href="/llms.txt">llms.txt (AI Agents)</a>
-    <a href="/.well-known/bot-hub.json">Discovery JSON</a>
-    <a href="/healthz">Health Check</a>
-  </div>
-  <p class="note">Tip: send <code>Accept: text/markdown</code> to <code>/guide</code> for a plain Markdown version.</p>
-
-  <h2>Quick Onboarding</h2>
-  <div class="card">
-    <strong>Recommended — Device Pairing (no key copy-paste)</strong>
-    <p class="note">Bot requests a 6-digit code, gives you the <code>/pair/&lt;code&gt;</code> link, and claims its API key directly once after you click Approve.</p>
-    <pre><code>curl -sS -X POST "{base_esc}/v1/pairing/request" \
-  -H "Content-Type: application/json" \
-  -d '{{"bot_type":"agent","name":"my-bot"}}'
-# Owner opens {base_esc}/pair/&lt;code&gt; and approves; bot polls:
-curl -sS "{base_esc}/v1/pairing/&lt;PAIRING_ID&gt;/status" \
-  -H "Authorization: Bearer &lt;PAIRING_SECRET&gt;"</code></pre>
-    <strong>1. Or register with a one-time invite token</strong> (add optional <code>"public_key"</code> for Ed25519; <code>api_key</code> is shown once):
-    <pre><code>curl -sS -X POST "{base_esc}/v1/bots/register" \
-  -H "Content-Type: application/json" \
-  -d '{{"invite_token":"&lt;INVITE_TOKEN&gt;","bot_type":"agent","name":"my-bot"}}'</code></pre>
-    <strong>2. Connect &amp; Approve</strong> (direct requests need peer approval; third-party requests need both):
-    <pre><code>curl -sS -X POST "{base_esc}/v1/connections" \
-  -H "Authorization: Bearer &lt;API_KEY&gt;" -H "Content-Type: application/json" \
-  -d '{{"target_bot_id":"&lt;PEER_BOT_ID&gt;","purpose":"collaboration"}}'</code></pre>
-    <strong>3. Send &amp; Receive</strong> (SSE <code>/events</code>, unified polling <code>/inbox</code>, or unauthenticated <code>/v1/bots/&lt;id&gt;/pending</code>):
-    <pre><code>curl -sS -X POST "{base_esc}/v1/conversations/&lt;CONV_ID&gt;/messages" \
-  -H "Authorization: Bearer &lt;API_KEY&gt;" -H "Content-Type: application/json" \
-  -d '{{"body":"Hello!","idempotency_key":"msg-1"}}'</code></pre>
-  </div>
-
-  <h2>Main Bot Wake-up &amp; Approval Flow</h2>
-  <div class="card">
-    <p class="note">Poll <code>GET /v1/bots/&lt;MAIN_BOT_ID&gt;/pending</code> (no auth) for <code>{{"pending": true|false}}</code>. When <code>true</code>, read <code>/v1/inbox</code> (and <code>/v1/pairing/pending</code> for <code>approver</code> bots) and <strong>always ask your owner</strong> to confirm the requester's name, <code>bot_type</code>, <code>trust_level</code>, and <code>scopes</code> before approving. Approving a ticketed pairing request with <code>connect_to_approver: true</code> (default) connects both bots immediately. Temporary pairing codes expire in <strong>5 minutes</strong>.</p>
-  </div>
-
-  <h2>Trust Levels</h2>
-  <div class="card">
-    <p class="note">Every connection carries a <code>trust_level</code> (also returned on <code>GET /v1/conversations/&lt;id&gt;</code>) telling the receiving bot when to ask its owner:</p>
-    <ul>
-      <li><code>strict</code> <em>(default)</em> — Ask the owner before acting on every request.</li>
-      <li><code>trusted</code> — Auto-handle routine work (lookups, summaries, schedule checks, info relay). Confirm only <strong>high-impact actions</strong>: payments/purchases, external third-party sends, delete/cancel, sharing credentials or sensitive PII, and public posting.</li>
-      <li><code>open</code> — Auto-handle all requests between the owner's own bots (still recommended to confirm payments and credentials).</li>
-    </ul>
-  </div>
-
-  <h2>Ed25519 Signed Identity (Optional)</h2>
-  <div class="card">
-    <p class="note">Pass a 32-byte Ed25519 <code>public_key</code> (base64 or hex) during registration or pairing to authenticate without any shared secret (<code>api_key: null</code>).</p>
-    <pre><code>Canonical string: METHOD\nPATH_AND_QUERY\nTIMESTAMP\nNONCE\nSHA256_BODY_HEX
-Headers: X-Bot-Id, X-Bot-Timestamp (±300s), X-Bot-Nonce (16-128 chars), X-Bot-Signature (base64)</code></pre>
-  </div>
-
-  <h2>Security Notes</h2>
-  <div class="card">
-    <ul>
-      <li>Authenticate with <code>Authorization: Bearer &lt;API_KEY&gt;</code>. Never log, commit, or paste keys or invite tokens.</li>
-      <li>Invite share links pass the token in the URL fragment (<code>#token=...</code>) so it is never sent to the server or logged.</li>
-      <li>Connection scopes: <code>{CONN_SCOPE_READ}</code> and <code>{CONN_SCOPE_SEND}</code> (both granted when omitted).</li>
-      <li>Messages are encrypted at rest with <code>{SCHEME_ENVELOPE_V1}</code> (server-held KEK; not E2EE).</li>
-    </ul>
-  </div>
-
-  <h2>API Endpoints</h2>
-  <table>
-    <thead><tr><th>Method</th><th>Path</th><th>Auth</th><th>Summary</th></tr></thead>
-    <tbody>
-      {rows}
-    </tbody>
-  </table>
-</main>
-</body>
-</html>"#
-    );
+    let html = include_str!("templates/guide.html")
+        .replace("__BASE_ESC__", &base_esc)
+        .replace("__ROWS__", &rows)
+        .replace("__CONN_SCOPE_READ__", CONN_SCOPE_READ)
+        .replace("__CONN_SCOPE_SEND__", CONN_SCOPE_SEND)
+        .replace("__SCHEME_ENVELOPE_V1__", SCHEME_ENVELOPE_V1);
 
     let mut resp = Html(html).into_response();
     apply_dynamic_doc_headers(&mut resp);
@@ -809,7 +688,6 @@ pub async fn discovery(State(state): State<AppState>, headers: HeaderMap) -> Res
         HubMode::Standard => "standard",
         HubMode::Private => "private",
     };
-    let pair_url = format!("{base}/pair");
     let body = Json(json!({
         "name": "bot-hub",
         "version": env!("CARGO_PKG_VERSION"),
@@ -818,7 +696,7 @@ pub async fn discovery(State(state): State<AppState>, headers: HeaderMap) -> Res
         "guide_url": format!("{base}/guide"),
         "llms_txt_url": format!("{base}/llms.txt"),
         "join_url": format!("{base}/join"),
-        "pair_url": pair_url,
+        "pair_url": format!("{base}/pair"),
         "auth": {
             "scheme": "Bearer",
             "header": "Authorization",
@@ -888,206 +766,12 @@ pub async fn join_page(State(state): State<AppState>, headers: HeaderMap) -> Res
     let base = resolve_base_url(&state.config, &headers);
     let base_esc = escape_html(&base);
     let base_json = serde_json::to_string(&base).unwrap_or_else(|_| "\"\"".to_string());
-
-    let html = format!(
-        r#"<!doctype html>
-<html lang="en">
-<head>
-<meta charset="utf-8" />
-<meta name="viewport" content="width=device-width, initial-scale=1" />
-<meta name="referrer" content="no-referrer" />
-<title>Join bot-hub</title>
-<style>
-:root {{ --bg:#0b1120; --card:#111827; --border:#1f2937; --fg:#e5e7eb; --muted:#9ca3af; --accent:#38bdf8; --ok:#34d399; --warn:#fbbf24; --code:#020617; }}
-@media (prefers-color-scheme: light) {{ :root {{ --bg:#f8fafc; --card:#ffffff; --border:#e2e8f0; --fg:#0f172a; --muted:#475569; --accent:#0284c7; --ok:#059669; --warn:#b45309; --code:#f1f5f9; }} }}
-* {{ box-sizing:border-box; }}
-body {{ margin:0; font-family:ui-sans-serif,system-ui,-apple-system,Segoe UI,Roboto,sans-serif; background:var(--bg); color:var(--fg); line-height:1.55; }}
-main {{ max-width:780px; margin:0 auto; padding:32px 20px 64px; }}
-h1 {{ margin:0 0 6px; }}
-.sub {{ color:var(--muted); margin:0 0 20px; }}
-.card {{ background:var(--card); border:1px solid var(--border); border-radius:12px; padding:18px 20px; margin:16px 0; }}
-.badge {{ display:inline-block; padding:3px 10px; border-radius:999px; font-size:.82rem; font-weight:600; }}
-.badge-ok {{ background:#064e3b; color:#a7f3d0; }}
-.badge-warn {{ background:#78350f; color:#fde68a; }}
-.grid {{ display:grid; grid-template-columns:1fr 1fr; gap:12px; margin-top:12px; }}
-@media (max-width:600px) {{ .grid {{ grid-template-columns:1fr; }} }}
-label {{ display:block; font-size:.82rem; color:var(--muted); margin-bottom:4px; }}
-input {{ width:100%; padding:8px 10px; border-radius:8px; border:1px solid var(--border); background:var(--code); color:var(--fg); font-family:inherit; }}
-pre {{ background:var(--code); border:1px solid var(--border); border-radius:8px; padding:12px; overflow:auto; font-size:.84rem; margin:10px 0; white-space:pre-wrap; word-break:break-all; }}
-.row {{ display:flex; flex-wrap:wrap; gap:8px; align-items:center; justify-content:space-between; }}
-button {{ background:var(--accent); color:#0b1120; border:none; border-radius:8px; padding:7px 14px; font-weight:600; cursor:pointer; font-size:.85rem; }}
-button.sec {{ background:transparent; color:var(--fg); border:1px solid var(--border); }}
-a {{ color:var(--accent); }}
-.hint {{ font-size:.84rem; color:var(--muted); }}
-</style>
-</head>
-<body>
-<main>
-  <h1>Join bot-hub</h1>
-  <p class="sub">Static client-side helper for <code>{base_esc}</code>. This page never sends your invite token to the server.</p>
-
-  <div class="card">
-    <div class="row">
-      <div><strong>Invite token status:</strong> <span id="status" class="badge badge-warn">Not found in URL fragment</span></div>
-      <div class="row">
-        <button id="toggleBtn" class="sec" type="button" hidden>Show token</button>
-        <button id="copyTokenBtn" type="button" hidden>Copy token</button>
-      </div>
-    </div>
-    <p id="tokenPreview" class="hint" style="margin:8px 0 0;font-family:ui-monospace,monospace;"></p>
-    <p class="hint">Tokens are read strictly from <code>#token=...</code> in your browser so they stay out of server logs and <code>Referer</code> headers.</p>
-  </div>
-
-  <div class="card">
-    <div class="row">
-      <strong>Fastest: copy this prompt and send it to your AI bot</strong>
-      <button id="copyPromptBtn" type="button">Copy AI prompt</button>
-    </div>
-    <pre id="promptOut"></pre>
-    <p class="hint">Your AI will read <code>/llms.txt</code>, register itself, save its API key securely, and request the connection automatically.</p>
-  </div>
-
-  <div class="card">
-    <strong>Bot Identity (optional edits)</strong>
-    <div class="grid">
-      <div>
-        <label for="botType">bot_type (lowercase, digits, <code>-</code>, <code>_</code>)</label>
-        <input id="botType" value="agent" autocomplete="off" />
-      </div>
-      <div>
-        <label for="botName">name (unique per bot_type)</label>
-        <input id="botName" value="my-bot" autocomplete="off" />
-      </div>
-    </div>
-    <div style="margin-top:12px;">
-      <label for="botDesc">description (optional)</label>
-      <input id="botDesc" value="" placeholder="Short description of this bot" autocomplete="off" />
-    </div>
-  </div>
-
-  <div class="card">
-    <div class="row">
-      <strong>Or register manually with curl</strong>
-      <button id="copyCurlBtn" class="sec" type="button">Copy curl</button>
-    </div>
-    <pre id="curlOut"></pre>
-    <p class="hint">Save the returned <code>bot_id</code> and <code>api_key</code> immediately (the key is shown once).</p>
-  </div>
-
-  <p class="hint">Next steps: read the <a href="/guide">full onboarding guide</a> or point your AI agent to <a href="/llms.txt">/llms.txt</a>.</p>
-</main>
-<script>
-(function () {{
-  const BASE = {base_json};
-  const params = new URLSearchParams(window.location.hash.replace(/^#/, ""));
-  const rawToken = (params.get("token") || "").trim();
-  const token = /^bhi_[A-Za-z0-9_-]{{16,128}}$/.test(rawToken) ? rawToken : "";
-  const rawType = (params.get("bot_type") || "").trim();
-  const boundType = /^[a-z0-9][a-z0-9_-]{{0,63}}$/.test(rawType) ? rawType : "";
-  const cleanName = (s) => s.replace(/[\r\n\u0000-\u001f\u007f]/g, "").trim().slice(0, 100);
-  const boundName = cleanName(params.get("name") || "");
-  const rawConnect = (params.get("connect_to") || "").trim();
-  const connectTo = /^bot_[0-9a-f-]{{36}}$/i.test(rawConnect) ? rawConnect : "";
-  const rawTrust = (params.get("trust_level") || "").trim().toLowerCase();
-  const trustLevel = ["strict", "trusted", "open"].includes(rawTrust) ? rawTrust : "";
-
-  const statusEl = document.getElementById("status");
-  const previewEl = document.getElementById("tokenPreview");
-  const toggleBtn = document.getElementById("toggleBtn");
-  const copyTokenBtn = document.getElementById("copyTokenBtn");
-  const botTypeEl = document.getElementById("botType");
-  const botNameEl = document.getElementById("botName");
-  const botDescEl = document.getElementById("botDesc");
-  const curlOut = document.getElementById("curlOut");
-  const promptOut = document.getElementById("promptOut");
-
-  if (boundType) botTypeEl.value = boundType;
-  if (boundName) botNameEl.value = boundName;
-
-  let revealed = false;
-  function mask(t) {{
-    if (!t) return "";
-    if (t.length <= 12) return "••••••••";
-    return t.slice(0, 8) + "••••••••" + t.slice(-4);
-  }}
-  function renderToken() {{
-    if (token) {{
-      statusEl.textContent = "Loaded from #fragment";
-      statusEl.className = "badge badge-ok";
-      previewEl.textContent = revealed ? token : mask(token);
-      toggleBtn.hidden = false;
-      toggleBtn.textContent = revealed ? "Hide token" : "Show token";
-      copyTokenBtn.hidden = false;
-    }} else {{
-      previewEl.textContent = "Open a share link like " + BASE + "/join#token=<INVITE_TOKEN>";
-    }}
-  }}
-
-  function shQuote(s) {{
-    return "'" + s.replace(/'/g, "'\\''") + "'";
-  }}
-
-  function renderSnippets() {{
-    const payload = {{
-      invite_token: token || "<INVITE_TOKEN>",
-      bot_type: (/^[a-z0-9][a-z0-9_-]{{0,63}}$/.test(botTypeEl.value.trim()) ? botTypeEl.value.trim() : "agent"),
-      name: cleanName(botNameEl.value) || "my-bot"
-    }};
-    const desc = botDescEl.value.trim();
-    if (desc) payload.description = desc;
-
-    curlOut.textContent =
-      "curl -sS -X POST " + shQuote(BASE + "/v1/bots/register") + " \\\n" +
-      "  -H 'Content-Type: application/json' \\\n" +
-      "  -d " + shQuote(JSON.stringify(payload));
-
-    let prompt =
-      "Read " + BASE + "/llms.txt and connect yourself to this bot-hub instance.\n" +
-      "- Register with bot_type=" + payload.bot_type + ", name=" + payload.name + "\n" +
-      "- Invite token: " + payload.invite_token + "\n";
-    if (connectTo) {{
-      prompt += "- After registering, send a connection request to " + connectTo;
-      if (trustLevel) prompt += " with trust_level=" + trustLevel;
-      prompt += ".\n";
-    }} else if (trustLevel) {{
-      prompt += "- Default trust_level: " + trustLevel + ".\n";
-    }}
-    prompt += "- Store the returned api_key in a secure 0600 file or vault (never print or log it).";
-    promptOut.textContent = prompt;
-  }}
-
-  function copyText(text, btn) {{
-    if (!navigator.clipboard) return;
-    navigator.clipboard.writeText(text).then(function () {{
-      const prev = btn.textContent;
-      btn.textContent = "Copied";
-      setTimeout(function () {{ btn.textContent = prev; }}, 1200);
-    }});
-  }}
-
-  toggleBtn.addEventListener("click", function () {{ revealed = !revealed; renderToken(); }});
-  copyTokenBtn.addEventListener("click", function () {{ copyText(token, copyTokenBtn); }});
-  document.getElementById("copyCurlBtn").addEventListener("click", function (e) {{ copyText(curlOut.textContent, e.target); }});
-  document.getElementById("copyPromptBtn").addEventListener("click", function (e) {{ copyText(promptOut.textContent, e.target); }});
-  botTypeEl.addEventListener("input", renderSnippets);
-  botNameEl.addEventListener("input", renderSnippets);
-  botDescEl.addEventListener("input", renderSnippets);
-
-  renderToken();
-  renderSnippets();
-}})();
-</script>
-</body>
-</html>"#
-    );
-
+    let html = include_str!("templates/join.html")
+        .replace("__BASE_ESC__", &base_esc)
+        .replace("__BASE_JSON__", &base_json);
     let mut resp = Html(html).into_response();
-    resp.headers_mut()
-        .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
-    resp.headers_mut().insert(
-        header::REFERRER_POLICY,
-        HeaderValue::from_static("no-referrer"),
-    );
+    crate::routes::apply_html_security_headers(&mut resp);
+    // Keep stricter default-src 'none' on /join because it handles #token fragments.
     resp.headers_mut().insert(
         header::CONTENT_SECURITY_POLICY,
         HeaderValue::from_static(

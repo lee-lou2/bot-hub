@@ -1,5 +1,5 @@
-//! Bearer authentication extractors ([`AdminAuth`], [`BotAuth`], [`CallerAuth`])
-//! and dual IP + principal rate-limiting middleware.
+//! Authentication extractors (`AdminAuth`, `AdminOrSessionAuth`, `ApproverOrAdminAuth`,
+//! `BotAuth`, `CallerAuth`), Ed25519 request-signature middleware, and rate limiting.
 
 use std::net::{IpAddr, SocketAddr};
 
@@ -151,19 +151,11 @@ impl FromRequestParts<AppState> for AdminOrSessionAuth {
                     parts.method,
                     Method::POST | Method::PUT | Method::PATCH | Method::DELETE
                 );
-                if is_mutating {
-                    let has_csrf = parts
-                        .headers
-                        .get("x-bot-hub-action")
-                        .and_then(|v| v.to_str().ok())
-                        .map(|v| v.trim() == "1")
-                        .unwrap_or(false);
-                    if !has_csrf {
-                        return Err(AppError::forbidden(
-                            "missing_csrf_header",
-                            "include header 'X-Bot-Hub-Action: 1' for session-authenticated actions",
-                        ));
-                    }
+                if is_mutating && !has_header_eq(&parts.headers, "x-bot-hub-action", "1") {
+                    return Err(AppError::forbidden(
+                        "missing_csrf_header",
+                        "include header 'X-Bot-Hub-Action: 1' for session-authenticated actions",
+                    ));
                 }
                 return Ok(AdminOrSessionAuth {
                     actor: "admin:session".to_string(),
@@ -175,6 +167,21 @@ impl FromRequestParts<AppState> for AdminOrSessionAuth {
             "admin Bearer token or active admin session cookie is required",
         ))
     }
+}
+
+async fn require_approver_bot(parts: &Parts, state: &AppState) -> AppResult<ApproverOrAdminAuth> {
+    let bot_auth = authenticate_bot(parts, state).await?;
+    if bot_auth.bot.role != ROLE_APPROVER {
+        return Err(AppError::forbidden(
+            "approver_required",
+            "bot does not have the 'approver' role",
+        ));
+    }
+    Ok(ApproverOrAdminAuth {
+        actor: format!("bot:{}", bot_auth.bot.id),
+        approver_bot_id: Some(bot_auth.bot.id),
+        is_admin: false,
+    })
 }
 
 impl FromRequestParts<AppState> for ApproverOrAdminAuth {
@@ -192,53 +199,28 @@ impl FromRequestParts<AppState> for ApproverOrAdminAuth {
                     is_admin: true,
                 });
             }
-            let bot_auth = authenticate_bot(parts, state).await?;
-            if bot_auth.bot.role != ROLE_APPROVER {
-                return Err(AppError::forbidden(
-                    "approver_required",
-                    "bot does not have the 'approver' role",
-                ));
-            }
-            return Ok(ApproverOrAdminAuth {
-                actor: format!("bot:{}", bot_auth.bot.id),
-                approver_bot_id: Some(bot_auth.bot.id),
-                is_admin: false,
-            });
+            return require_approver_bot(parts, state).await;
         }
         if parts.extensions.get::<VerifiedBotSignature>().is_some() {
-            let bot_auth = authenticate_bot(parts, state).await?;
-            if bot_auth.bot.role != ROLE_APPROVER {
-                return Err(AppError::forbidden(
-                    "approver_required",
-                    "bot does not have the 'approver' role",
-                ));
-            }
-            return Ok(ApproverOrAdminAuth {
-                actor: format!("bot:{}", bot_auth.bot.id),
-                approver_bot_id: Some(bot_auth.bot.id),
-                is_admin: false,
-            });
+            return require_approver_bot(parts, state).await;
         }
-        if let Ok(admin_sess) = AdminOrSessionAuth::from_request_parts(parts, state).await {
-            return Ok(ApproverOrAdminAuth {
+        match AdminOrSessionAuth::from_request_parts(parts, state).await {
+            Ok(admin_sess) => Ok(ApproverOrAdminAuth {
                 actor: admin_sess.actor,
                 approver_bot_id: None,
                 is_admin: true,
-            });
+            }),
+            Err(
+                err @ AppError::Api {
+                    code: "missing_csrf_header",
+                    ..
+                },
+            ) => Err(err),
+            Err(_) => Err(AppError::unauthorized(
+                "missing_approver_auth",
+                "admin token, admin session cookie, or approver bot credential is required",
+            )),
         }
-        // Re-check CSRF error explicitly when a valid session cookie is present without CSRF header.
-        if let Some(raw_session) = extract_cookie(&parts.headers, ADMIN_SESSION_COOKIE) {
-            if state.admin_sessions.validate(&sha256_hex(&raw_session)) {
-                return Err(AppError::forbidden(
-                    "missing_csrf_header",
-                    "include header 'X-Bot-Hub-Action: 1' for session-authenticated actions",
-                ));
-            }
-        }
-        Err(AppError::unauthorized(
-            "missing_approver_auth",
-            "admin token, admin session cookie, or approver bot credential is required",
-        ))
     }
 }
 
@@ -393,28 +375,30 @@ pub async fn rate_limit_middleware(
             format!("key:{}", &sha256_hex(tok)[..16])
         };
         state.rate_limiter.check(&principal_key)?;
-    } else if let Some(bot_id) = req
-        .headers()
-        .get("x-bot-id")
-        .and_then(|v| v.to_str().ok())
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-    {
+    } else if let Some(bot_id) = read_header(req.headers(), "x-bot-id") {
         state
             .rate_limiter
-            .check(&format!("sig:{}", &sha256_hex(bot_id)[..16]))?;
+            .check(&format!("sig:{}", &sha256_hex(&bot_id)[..16]))?;
     }
 
     Ok(next.run(req).await)
 }
 
-fn read_header(headers: &HeaderMap, name: &'static str) -> Option<String> {
+pub(crate) fn read_header(headers: &HeaderMap, name: &'static str) -> Option<String> {
     headers
         .get(name)
         .and_then(|v| v.to_str().ok())
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .map(str::to_string)
+}
+
+pub(crate) fn has_header_eq(headers: &HeaderMap, name: &'static str, expected: &str) -> bool {
+    headers
+        .get(name)
+        .and_then(|v| v.to_str().ok())
+        .map(|v| v.trim() == expected)
+        .unwrap_or(false)
 }
 
 /// Verifies optional Ed25519 request signatures when `Authorization` is absent and

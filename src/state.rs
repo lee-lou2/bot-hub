@@ -13,7 +13,7 @@ use crate::{
     crypto::{KeyMaster, WrappedDek},
     error::{AppError, AppResult},
     events::EventBus,
-    models::{ConversationRecord, MessageView, NewAuditLog, StoredMessage},
+    models::{expires_in_rfc3339, ConversationRecord, MessageView, NewAuditLog, StoredMessage},
     ratelimit::RateLimiter,
     store::Store,
 };
@@ -33,10 +33,71 @@ const PAIRING_MAX_IP_FAILURES: u32 = 5;
 const PAIRING_MAX_GLOBAL_FAILURES: u32 = 20;
 
 #[derive(Default)]
+struct LockoutWindow {
+    per_key: HashMap<String, (u32, Instant)>,
+    global: Option<(u32, Instant)>,
+}
+
+impl LockoutWindow {
+    fn check(
+        &mut self,
+        now: Instant,
+        key: &str,
+        max_key: u32,
+        max_global: u32,
+        window_secs: u64,
+    ) -> AppResult<()> {
+        let window = Duration::from_secs(window_secs);
+        if self.per_key.len() > 256 {
+            self.per_key
+                .retain(|_, (_, since)| now.duration_since(*since) < window);
+        }
+        if let Some((gc, gs)) = self.global {
+            if now.duration_since(gs) >= window {
+                self.global = None;
+            } else if gc >= max_global {
+                return Err(AppError::RateLimited {
+                    retry_after_secs: window_secs
+                        - now.duration_since(gs).as_secs().min(window_secs - 1),
+                });
+            }
+        }
+        if let Some((c, s)) = self.per_key.get(key).copied() {
+            if now.duration_since(s) >= window {
+                self.per_key.remove(key);
+            } else if c >= max_key {
+                return Err(AppError::RateLimited {
+                    retry_after_secs: window_secs
+                        - now.duration_since(s).as_secs().min(window_secs - 1),
+                });
+            }
+        }
+        Ok(())
+    }
+
+    fn record_failure(&mut self, now: Instant, key: &str, window_secs: u64) {
+        let window = Duration::from_secs(window_secs);
+        let rec = self.per_key.entry(key.to_string()).or_insert((0, now));
+        if now.duration_since(rec.1) >= window {
+            *rec = (1, now);
+        } else {
+            rec.0 += 1;
+        }
+        match &mut self.global {
+            Some((gc, gs)) if now.duration_since(*gs) < window => *gc += 1,
+            other => *other = Some((1, now)),
+        }
+    }
+
+    fn clear(&mut self, key: &str) {
+        self.per_key.remove(key);
+    }
+}
+
+#[derive(Default)]
 struct PairingInner {
     codes: HashMap<String, PairingCode>,
-    failures: HashMap<String, (u32, Instant)>,
-    global_failures: Option<(u32, Instant)>,
+    lockout: LockoutWindow,
 }
 
 /// In-memory store for 6-digit pairing codes with atomic per-IP and global failure lockout.
@@ -60,8 +121,7 @@ impl PairingStore {
         while inner.codes.contains_key(&code) {
             code = format!("{:06}", rng.gen_range(0..1_000_000));
         }
-        let expires_at = (chrono::Utc::now() + chrono::Duration::seconds(ttl_secs as i64))
-            .to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
+        let expires_at = expires_in_rfc3339(ttl_secs as i64);
         let entry = PairingCode {
             code: code.clone(),
             default_trust_level,
@@ -77,58 +137,22 @@ impl PairingStore {
     /// Call [`Self::restore`] if the subsequent database registration fails.
     pub fn take(&self, client_ip: &str, code: &str) -> AppResult<PairingCode> {
         let now = Instant::now();
-        let window = Duration::from_secs(PAIRING_LOCKOUT_SECS);
         let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-
-        // Prune expired codes and stale failure entries to bound memory.
         inner.codes.retain(|_, v| v.expires_instant > now);
-        if inner.failures.len() > 256 {
-            inner
-                .failures
-                .retain(|_, (_, since)| now.duration_since(*since) < window);
-        }
-
-        if let Some((g_count, g_since)) = inner.global_failures {
-            if now.duration_since(g_since) >= window {
-                inner.global_failures = None;
-            } else if g_count >= PAIRING_MAX_GLOBAL_FAILURES {
-                return Err(AppError::RateLimited {
-                    retry_after_secs: PAIRING_LOCKOUT_SECS
-                        - now
-                            .duration_since(g_since)
-                            .as_secs()
-                            .min(PAIRING_LOCKOUT_SECS - 1),
-                });
-            }
-        }
-
-        if let Some((count, since)) = inner.failures.get(client_ip).copied() {
-            if now.duration_since(since) >= window {
-                inner.failures.remove(client_ip);
-            } else if count >= PAIRING_MAX_IP_FAILURES {
-                return Err(AppError::RateLimited {
-                    retry_after_secs: PAIRING_LOCKOUT_SECS
-                        - now
-                            .duration_since(since)
-                            .as_secs()
-                            .min(PAIRING_LOCKOUT_SECS - 1),
-                });
-            }
-        }
-
+        inner.lockout.check(
+            now,
+            client_ip,
+            PAIRING_MAX_IP_FAILURES,
+            PAIRING_MAX_GLOBAL_FAILURES,
+            PAIRING_LOCKOUT_SECS,
+        )?;
         if let Some(entry) = inner.codes.remove(code.trim()) {
-            inner.failures.remove(client_ip);
+            inner.lockout.clear(client_ip);
             Ok(entry)
         } else {
-            let rec = inner
-                .failures
-                .entry(client_ip.to_string())
-                .or_insert((0, now));
-            rec.0 += 1;
-            match &mut inner.global_failures {
-                Some((g, _)) => *g += 1,
-                None => inner.global_failures = Some((1, now)),
-            }
+            inner
+                .lockout
+                .record_failure(now, client_ip, PAIRING_LOCKOUT_SECS);
             Err(AppError::unauthorized(
                 "invalid_pairing_code",
                 "pairing code is invalid or expired",
@@ -209,12 +233,10 @@ impl NonceCache {
     }
 }
 
-type LockoutState = (HashMap<String, (u32, Instant)>, Option<(u32, Instant)>);
-
 /// Atomic per-IP + global failure lockout tracker for device pairing and admin login.
 #[derive(Default)]
 pub struct LockoutTracker {
-    inner: Mutex<LockoutState>,
+    inner: Mutex<LockoutWindow>,
 }
 
 impl LockoutTracker {
@@ -225,56 +247,27 @@ impl LockoutTracker {
         max_global: u32,
         window_secs: u64,
     ) -> AppResult<()> {
-        let now = Instant::now();
-        let window = Duration::from_secs(window_secs);
-        let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-        let (ref mut map, ref mut global) = *guard;
-        if map.len() > 256 {
-            map.retain(|_, (_, since)| now.duration_since(*since) < window);
-        }
-        if let Some((gc, gs)) = *global {
-            if now.duration_since(gs) >= window {
-                *global = None;
-            } else if gc >= max_global {
-                return Err(AppError::RateLimited {
-                    retry_after_secs: window_secs
-                        - now.duration_since(gs).as_secs().min(window_secs - 1),
-                });
-            }
-        }
-        if let Some((c, s)) = map.get(key).copied() {
-            if now.duration_since(s) >= window {
-                map.remove(key);
-            } else if c >= max_ip {
-                return Err(AppError::RateLimited {
-                    retry_after_secs: window_secs
-                        - now.duration_since(s).as_secs().min(window_secs - 1),
-                });
-            }
-        }
-        Ok(())
+        self.inner.lock().unwrap_or_else(|e| e.into_inner()).check(
+            Instant::now(),
+            key,
+            max_ip,
+            max_global,
+            window_secs,
+        )
     }
 
     pub fn record_failure(&self, key: &str, window_secs: u64) {
-        let now = Instant::now();
-        let window = Duration::from_secs(window_secs);
-        let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-        let (ref mut map, ref mut global) = *guard;
-        let rec = map.entry(key.to_string()).or_insert((0, now));
-        if now.duration_since(rec.1) >= window {
-            *rec = (1, now);
-        } else {
-            rec.0 += 1;
-        }
-        match global {
-            Some((gc, gs)) if now.duration_since(*gs) < window => *gc += 1,
-            other => *other = Some((1, now)),
-        }
+        self.inner
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .record_failure(Instant::now(), key, window_secs);
     }
 
     pub fn clear(&self, key: &str) {
-        let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-        guard.0.remove(key);
+        self.inner
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clear(key);
     }
 }
 

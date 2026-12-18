@@ -122,8 +122,7 @@ pub async fn create_connection(
             "expires_in_secs must be between 1 and 7776000",
         ));
     }
-    let expires_at = (chrono::Utc::now() + chrono::Duration::seconds(ttl))
-        .to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
+    let expires_at = crate::models::expires_in_rfc3339(ttl);
 
     let (canon_a, canon_b) = canonical_pair(&raw_a, &raw_b);
     let pre_approve_a = req_type == "bot" && req_id == canon_a;
@@ -278,24 +277,7 @@ pub async fn approve_connection(
     let rec = outcome.connection;
 
     if outcome.became_active {
-        let payload = json!({
-            "connection_id": rec.id,
-            "conversation_id": rec.conversation_id,
-            "bot_a_id": rec.bot_a_id,
-            "bot_b_id": rec.bot_b_id,
-        });
-        for recipient in [&rec.bot_a_id, &rec.bot_b_id] {
-            let _ = state
-                .store
-                .push_inbox_event(
-                    recipient,
-                    "connection.approved",
-                    &rec.id,
-                    rec.conversation_id.as_deref(),
-                    &payload,
-                )
-                .await;
-        }
+        crate::routes::notify_connection_approved(&state, &rec).await;
     }
 
     state

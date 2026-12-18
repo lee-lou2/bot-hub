@@ -13,9 +13,10 @@ use crate::{
     error::{AppError, AppJson, AppResult},
     events::LiveEvent,
     models::{
-        validate_bot_type, validate_description, validate_name, validate_scopes, NewAuditLog,
-        DEFAULT_BOT_SCOPE,
+        expires_in_rfc3339, validate_bot_type, validate_description, validate_name,
+        validate_scopes, NewAuditLog, DEFAULT_BOT_SCOPE,
     },
+    routes::generate_api_key_bundle,
     state::AppState,
     store::{CreateApiKeyInput, RegisterBotInput, UpdateBotProfileInput},
 };
@@ -69,10 +70,7 @@ pub async fn register_bot(
 
     let bot_id = format!("bot_{}", Uuid::new_v4());
     let (key_id, api_key, prefix, key_hash) = if issue_api_key {
-        let kid = format!("key_{}", Uuid::new_v4());
-        let raw = generate_token("bhk");
-        let pfx = key_prefix(&raw);
-        let h = sha256_hex(&raw);
+        let (kid, raw, pfx, h) = generate_api_key_bundle();
         (kid, Some(raw), pfx, h)
     } else {
         (String::new(), None, String::new(), String::new())
@@ -270,10 +268,7 @@ pub async fn rotate_key(
                     "expires_in_secs must be between 1 and 31536000",
                 ));
             }
-            Some(
-                (chrono::Utc::now() + chrono::Duration::seconds(ttl))
-                    .to_rfc3339_opts(chrono::SecondsFormat::Millis, true),
-            )
+            Some(expires_in_rfc3339(ttl))
         }
         None => None,
     };

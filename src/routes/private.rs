@@ -10,7 +10,7 @@ use std::net::SocketAddr;
 
 use axum::{
     extract::{ConnectInfo, Extension, Path, State},
-    http::{header, HeaderMap, HeaderValue, StatusCode},
+    http::{header, HeaderMap, StatusCode},
     response::{Html, IntoResponse, Response},
     Json,
 };
@@ -19,16 +19,15 @@ use serde_json::json;
 use uuid::Uuid;
 
 use crate::{
-    auth::{is_local_or_tailnet_ip, resolve_client_ip},
+    auth::{has_header_eq, is_local_or_tailnet_ip, read_header, resolve_client_ip},
     config::HubMode,
-    crypto::{generate_token, key_prefix, sha256_hex},
     error::{AppError, AppJson, AppResult},
     models::{
-        canonical_pair, stricter_trust, validate_bot_type, validate_description, validate_name,
-        validate_trust_level, NewAuditLog, CONN_SCOPE_READ, CONN_SCOPE_SEND, DEFAULT_BOT_SCOPE,
-        TRUST_TRUSTED,
+        canonical_pair, expires_in_rfc3339, stricter_trust, validate_bot_type,
+        validate_description, validate_name, validate_trust_level, NewAuditLog, CONN_SCOPE_READ,
+        CONN_SCOPE_SEND, DEFAULT_BOT_SCOPE, TRUST_TRUSTED,
     },
-    routes::guide::resolve_base_url,
+    routes::{generate_api_key_bundle, guide::resolve_base_url, notify_connection_approved},
     state::AppState,
     store::{CreateConnectionInput, RegisterBotDirectInput},
 };
@@ -98,33 +97,21 @@ fn require_private_caller(
                 ));
             }
         }
-        let login = headers
-            .get("tailscale-user-login")
-            .and_then(|v| v.to_str().ok())
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .ok_or_else(|| {
-                AppError::forbidden(
-                    "tailscale_header_required",
-                    "Tailscale-User-Login header is required when BOT_HUB_TRUST_TAILSCALE_HEADER=1",
-                )
-            })?;
+        let login = read_header(headers, "tailscale-user-login").ok_or_else(|| {
+            AppError::forbidden(
+                "tailscale_header_required",
+                "Tailscale-User-Login header is required when BOT_HUB_TRUST_TAILSCALE_HEADER=1",
+            )
+        })?;
         format!("tailscale:{login}")
     } else {
         format!("private:{client_ip}")
     };
-    if require_csrf_header {
-        let has_hdr = headers
-            .get("x-bot-hub-private")
-            .and_then(|v| v.to_str().ok())
-            .map(|v| v.trim() == "1")
-            .unwrap_or(false);
-        if !has_hdr {
-            return Err(AppError::forbidden(
-                "missing_private_header",
-                "include header 'X-Bot-Hub-Private: 1' for direct private-mode actions",
-            ));
-        }
+    if require_csrf_header && !has_header_eq(headers, "x-bot-hub-private", "1") {
+        return Err(AppError::forbidden(
+            "missing_private_header",
+            "include header 'X-Bot-Hub-Private: 1' for direct private-mode actions",
+        ));
     }
     Ok((client_ip, actor))
 }
@@ -161,9 +148,7 @@ async fn create_and_activate_connection(
     }
     let (canon_a, canon_b) = canonical_pair(bot_a_id, bot_b_id);
     let conn_id = format!("conn_{}", Uuid::new_v4());
-    let expires_at = (chrono::Utc::now()
-        + chrono::Duration::seconds(state.config.default_connection_ttl_secs))
-    .to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
+    let expires_at = expires_in_rfc3339(state.config.default_connection_ttl_secs);
     state
         .store
         .create_connection(CreateConnectionInput {
@@ -187,25 +172,7 @@ async fn create_and_activate_connection(
         .approve_connection(&conn_id, &canon_b, &conv_id, &wrapped)
         .await?;
     let rec = outcome.connection;
-    let payload = json!({
-        "connection_id": rec.id,
-        "conversation_id": rec.conversation_id,
-        "bot_a_id": rec.bot_a_id,
-        "bot_b_id": rec.bot_b_id,
-        "trust_level": rec.trust_level,
-    });
-    for recipient in [&rec.bot_a_id, &rec.bot_b_id] {
-        let _ = state
-            .store
-            .push_inbox_event(
-                recipient,
-                "connection.approved",
-                &rec.id,
-                rec.conversation_id.as_deref(),
-                &payload,
-            )
-            .await;
-    }
+    notify_connection_approved(state, &rec).await;
     Ok(json!(rec))
 }
 
@@ -339,9 +306,7 @@ pub async fn register(
     };
 
     let bot_id = format!("bot_{}", Uuid::new_v4());
-    let key_id = format!("key_{}", Uuid::new_v4());
-    let api_key = generate_token("bhk");
-    let prefix = key_prefix(&api_key);
+    let (key_id, api_key, prefix, key_hash) = generate_api_key_bundle();
     let scopes = vec![DEFAULT_BOT_SCOPE.to_string()];
 
     let bot = match state
@@ -354,7 +319,7 @@ pub async fn register(
             default_trust_level: default_trust.clone(),
             key_id: key_id.clone(),
             key_prefix: prefix.clone(),
-            key_hash: sha256_hex(&api_key),
+            key_hash,
             scopes: scopes.clone(),
         })
         .await
@@ -382,6 +347,9 @@ pub async fn register(
         .await
         {
             Ok(conn_val) => connection = Some(conn_val),
+            Err(AppError::Internal(_)) => {
+                connection_error = Some("internal server error".to_string());
+            }
             Err(err) => connection_error = Some(err.to_string()),
         }
     }
@@ -487,25 +455,7 @@ pub async fn approve(
         became_active |= out.became_active;
     }
     if became_active {
-        let payload = json!({
-            "connection_id": final_rec.id,
-            "conversation_id": final_rec.conversation_id,
-            "bot_a_id": final_rec.bot_a_id,
-            "bot_b_id": final_rec.bot_b_id,
-            "trust_level": final_rec.trust_level,
-        });
-        for recipient in [&final_rec.bot_a_id, &final_rec.bot_b_id] {
-            let _ = state
-                .store
-                .push_inbox_event(
-                    recipient,
-                    "connection.approved",
-                    &final_rec.id,
-                    final_rec.conversation_id.as_deref(),
-                    &payload,
-                )
-                .await;
-        }
+        notify_connection_approved(&state, &final_rec).await;
     }
     state
         .record_audit(NewAuditLog {
@@ -530,155 +480,7 @@ pub async fn pair_page(
 ) -> AppResult<Response> {
     let conn_info = ci.map(|Extension(c)| c);
     require_private_caller(&state, &headers, conn_info.as_ref(), false)?;
-    let html = r#"<!doctype html>
-<html lang="en">
-<head>
-<meta charset="utf-8" />
-<meta name="viewport" content="width=device-width, initial-scale=1" />
-<title>bot-hub — Private Pairing</title>
-<style>
-:root { --bg:#0b1120; --card:#111827; --border:#1f2937; --fg:#e5e7eb; --muted:#9ca3af; --accent:#38bdf8; --ok:#34d399; --code:#020617; }
-@media (prefers-color-scheme: light) { :root { --bg:#f8fafc; --card:#ffffff; --border:#e2e8f0; --fg:#0f172a; --muted:#475569; --accent:#0284c7; --ok:#059669; --code:#f1f5f9; } }
-* { box-sizing:border-box; }
-body { margin:0; font-family:ui-sans-serif,system-ui,-apple-system,Segoe UI,Roboto,sans-serif; background:var(--bg); color:var(--fg); line-height:1.5; }
-main { max-width:820px; margin:0 auto; padding:28px 20px 64px; }
-h1 { margin:0 0 6px; }
-.sub { color:var(--muted); margin:0 0 20px; }
-.card { background:var(--card); border:1px solid var(--border); border-radius:12px; padding:18px 20px; margin:16px 0; }
-.grid { display:grid; grid-template-columns:repeat(auto-fit,minmax(170px,1fr)); gap:10px; margin-top:10px; }
-label { display:block; font-size:.82rem; color:var(--muted); margin-bottom:4px; }
-input,select { width:100%; padding:8px 10px; border-radius:8px; border:1px solid var(--border); background:var(--code); color:var(--fg); }
-button { background:var(--accent); color:#0b1120; border:none; border-radius:8px; padding:8px 14px; font-weight:600; cursor:pointer; }
-.code-box { font-size:2rem; font-weight:700; letter-spacing:.25em; font-family:ui-monospace,monospace; color:var(--ok); margin:10px 0; }
-pre { background:var(--code); border:1px solid var(--border); border-radius:8px; padding:12px; overflow:auto; font-size:.84rem; white-space:pre-wrap; word-break:break-all; }
-.row { display:flex; gap:10px; align-items:center; justify-content:space-between; flex-wrap:wrap; }
-.hint { font-size:.84rem; color:var(--muted); }
-.item { padding:8px 0; border-bottom:1px solid var(--border); display:flex; justify-content:space-between; align-items:center; gap:8px; }
-</style>
-</head>
-<body>
-<main>
-  <h1>Private Mode Pairing</h1>
-  <p class="sub">Local / tailnet-only one-click onboarding. No invite tokens required.</p>
-
-  <div class="card">
-    <div class="row">
-      <strong>1. Generate 6-digit pairing code</strong>
-      <button id="issueBtn" type="button">New code</button>
-    </div>
-    <div class="grid">
-      <div><label>Trust level</label><select id="pairTrust"><option value="trusted" selected>trusted</option><option value="strict">strict</option><option value="open">open</option></select></div>
-      <div><label>Auto-connect to</label><select id="pairPeer"><option value="">(none)</option></select></div>
-    </div>
-    <div id="codeOut" class="code-box" hidden></div>
-    <pre id="promptOut" hidden></pre>
-  </div>
-
-  <div class="card">
-    <strong>2. One-click register &amp; connect</strong>
-    <div class="grid">
-      <div><label>bot_type</label><input id="regType" value="agent" /></div>
-      <div><label>name</label><input id="regName" placeholder="my-bot" /></div>
-      <div><label>trust_level</label><select id="regTrust"><option value="trusted" selected>trusted</option><option value="strict">strict</option><option value="open">open</option></select></div>
-      <div><label>Connect to</label><select id="regPeer"><option value="">(none)</option></select></div>
-    </div>
-    <div style="margin-top:12px;"><button id="regBtn" type="button">Register &amp; Connect</button></div>
-    <pre id="regOut" hidden></pre>
-  </div>
-
-  <div class="card">
-    <strong>3. Quick connect existing bots</strong>
-    <div class="grid">
-      <div><label>Bot A</label><select id="connA"></select></div>
-      <div><label>Bot B</label><select id="connB"></select></div>
-      <div><label>trust_level</label><select id="connTrust"><option value="trusted" selected>trusted</option><option value="strict">strict</option><option value="open">open</option></select></div>
-    </div>
-    <div style="margin-top:12px;"><button id="connBtn" type="button">Connect now</button></div>
-    <pre id="connOut" hidden></pre>
-  </div>
-
-  <div class="card">
-    <strong>Pending connections</strong>
-    <div id="pendingList" class="hint">Loading...</div>
-  </div>
-</main>
-<script>
-const H = { "Content-Type": "application/json", "X-Bot-Hub-Private": "1" };
-async function loadState() {
-  const r = await fetch("/v1/private/state");
-  const d = await r.json();
-  const bots = d.bots || [];
-  for (const id of ["pairPeer", "regPeer", "connA", "connB"]) {
-    const sel = document.getElementById(id);
-    sel.innerHTML = "";
-    if (id === "pairPeer" || id === "regPeer") {
-      const o = document.createElement("option"); o.value = ""; o.textContent = "(none)"; sel.appendChild(o);
-    }
-    for (const b of bots) {
-      const o = document.createElement("option"); o.value = b.id; o.textContent = b.name + " (" + b.bot_type + ")"; sel.appendChild(o);
-    }
-  }
-  const pend = d.pending_connections || [];
-  const box = document.getElementById("pendingList");
-  box.innerHTML = "";
-  if (!pend.length) { box.textContent = "No pending requests."; return; }
-  for (const c of pend) {
-    const div = document.createElement("div"); div.className = "item";
-    const span = document.createElement("span");
-    span.textContent = c.id + " (" + c.bot_a_id + " <-> " + c.bot_b_id + ", trust=" + c.trust_level + ")";
-    const btn = document.createElement("button"); btn.textContent = "Approve";
-    btn.onclick = async () => {
-      await fetch("/v1/private/approve/" + encodeURIComponent(c.id), { method: "POST", headers: H });
-      loadState();
-    };
-    div.appendChild(span); div.appendChild(btn); box.appendChild(div);
-  }
-}
-document.getElementById("issueBtn").onclick = async () => {
-  const body = { default_trust_level: document.getElementById("pairTrust").value };
-  const peer = document.getElementById("pairPeer").value; if (peer) body.auto_connect_bot_id = peer;
-  const r = await fetch("/v1/private/pair-codes", { method: "POST", headers: H, body: JSON.stringify(body) });
-  const d = await r.json();
-  const c = document.getElementById("codeOut"); c.hidden = false; c.textContent = d.code || JSON.stringify(d);
-  const p = document.getElementById("promptOut"); p.hidden = false; p.textContent = d.pair_prompt || "";
-};
-document.getElementById("regBtn").onclick = async () => {
-  const body = {
-    bot_type: document.getElementById("regType").value.trim(),
-    name: document.getElementById("regName").value.trim(),
-    trust_level: document.getElementById("regTrust").value,
-  };
-  const peer = document.getElementById("regPeer").value; if (peer) body.connect_to_bot_id = peer;
-  const r = await fetch("/v1/private/register", { method: "POST", headers: H, body: JSON.stringify(body) });
-  const d = await r.json();
-  const o = document.getElementById("regOut"); o.hidden = false; o.textContent = JSON.stringify(d, null, 2);
-  loadState();
-};
-document.getElementById("connBtn").onclick = async () => {
-  const body = {
-    bot_a_id: document.getElementById("connA").value,
-    bot_b_id: document.getElementById("connB").value,
-    trust_level: document.getElementById("connTrust").value,
-  };
-  const r = await fetch("/v1/private/connect", { method: "POST", headers: H, body: JSON.stringify(body) });
-  const d = await r.json();
-  const o = document.getElementById("connOut"); o.hidden = false; o.textContent = JSON.stringify(d, null, 2);
-  loadState();
-};
-loadState();
-</script>
-</body>
-</html>"#;
-    let mut resp = Html(html).into_response();
-    resp.headers_mut()
-        .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
-    resp.headers_mut()
-        .insert(header::X_FRAME_OPTIONS, HeaderValue::from_static("DENY"));
-    resp.headers_mut().insert(
-        header::CONTENT_SECURITY_POLICY,
-        HeaderValue::from_static(
-            "default-src 'self'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; frame-ancestors 'none'",
-        ),
-    );
+    let mut resp = Html(include_str!("templates/pair_private.html")).into_response();
+    crate::routes::apply_html_security_headers(&mut resp);
     Ok(resp)
 }

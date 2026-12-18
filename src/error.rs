@@ -77,6 +77,14 @@ impl AppError {
         }
     }
 
+    pub fn gone(code: &'static str, message: impl Into<String>) -> Self {
+        Self::Api {
+            status: StatusCode::GONE,
+            code,
+            message: message.into(),
+        }
+    }
+
     pub fn payload_too_large(message: impl Into<String>) -> Self {
         Self::Api {
             status: StatusCode::PAYLOAD_TOO_LARGE,

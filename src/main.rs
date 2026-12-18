@@ -21,28 +21,25 @@ async fn main() {
         }
     };
 
-    let mode = config.mode;
-    let bind = config.bind;
-    let public_url = config.public_url.clone();
-    let db_path = config.db_path.clone();
-    let dev_dir = config.dev_secrets_dir.clone();
-    let trust_proxy = config.trust_proxy;
-
-    let (router, _state) = match build_app(config) {
+    let (router, state) = match build_app(config) {
         Ok(app) => app,
         Err(e) => {
             eprintln!("startup error: {e}");
             std::process::exit(1);
         }
     };
+    let cfg = &state.config;
+    let bind = cfg.bind;
+    let mode = cfg.mode;
+    let trust_proxy = cfg.trust_proxy;
 
-    if let Some(ref dir) = dev_dir {
+    if let Some(ref dir) = cfg.dev_secrets_dir {
         if let Err(e) = tighten_state_dir(dir) {
             eprintln!("permission error: {e}");
             std::process::exit(1);
         }
     }
-    if let Some(parent) = db_path.parent() {
+    if let Some(parent) = cfg.db_path.parent() {
         if !parent.as_os_str().is_empty() {
             let _ = tighten_state_dir(parent);
         }
@@ -56,7 +53,7 @@ async fn main() {
         }
     };
 
-    if let Some(dir) = dev_dir {
+    if let Some(ref dir) = cfg.dev_secrets_dir {
         tracing::info!(
             secrets_dir = %dir.display(),
             "dev-init active (secrets stored with mode 0600, never logged)"
@@ -74,11 +71,14 @@ async fn main() {
             "binding to non-loopback address; ensure TLS termination and reverse proxy (and set BOT_HUB_TRUST_PROXY=1 only behind a trusted proxy)"
         );
     }
-    let display_base = public_url.unwrap_or_else(|| format!("http://{bind}"));
+    let display_base = cfg
+        .public_url
+        .clone()
+        .unwrap_or_else(|| format!("http://{bind}"));
     tracing::info!(
         ?mode,
         %bind,
-        db = %db_path.display(),
+        db = %cfg.db_path.display(),
         guide_url = %format!("{display_base}/guide"),
         llms_txt = %format!("{display_base}/llms.txt"),
         discovery = %format!("{display_base}/.well-known/bot-hub.json"),

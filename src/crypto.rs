@@ -63,24 +63,8 @@ impl KeyMaster {
     }
 
     pub fn from_encoded(kek_id: impl Into<String>, encoded: &str) -> AppResult<Self> {
-        let trimmed = encoded.trim();
-        let bytes =
-            if trimmed.len() == KEY_LEN * 2 && trimmed.bytes().all(|b| b.is_ascii_hexdigit()) {
-                hex::decode(trimmed).map_err(|_| {
-                    AppError::internal("BOT_HUB_KEK must be 32-byte base64 or 64-char hex")
-                })?
-            } else {
-                general_purpose::STANDARD
-                    .decode(trimmed)
-                    .or_else(|_| general_purpose::URL_SAFE_NO_PAD.decode(trimmed))
-                    .or_else(|_| general_purpose::STANDARD_NO_PAD.decode(trimmed))
-                    .map_err(|_| {
-                        AppError::internal("BOT_HUB_KEK must be 32-byte base64 or 64-char hex")
-                    })?
-            };
-        let kek: [u8; KEY_LEN] = bytes
-            .try_into()
-            .map_err(|_| AppError::internal("BOT_HUB_KEK must decode to exactly 32 bytes"))?;
+        let kek = decode_key32(encoded)
+            .map_err(|_| AppError::internal("BOT_HUB_KEK must be 32-byte base64 or 64-char hex"))?;
         Ok(Self::new(kek_id, kek))
     }
 
@@ -253,33 +237,32 @@ pub fn sha256_bytes_hex(bytes: &[u8]) -> String {
     hex::encode(digest)
 }
 
-/// Parses and validates an Ed25519 public key encoded as 32-byte base64 (standard/URL-safe)
-/// or 64-char hex, returning its normalized standard-base64 form.
-pub fn normalize_ed25519_public_key(encoded: &str) -> AppResult<String> {
+fn decode_b64_any(trimmed: &str) -> Option<Vec<u8>> {
+    general_purpose::STANDARD
+        .decode(trimmed)
+        .or_else(|_| general_purpose::URL_SAFE_NO_PAD.decode(trimmed))
+        .or_else(|_| general_purpose::STANDARD_NO_PAD.decode(trimmed))
+        .ok()
+}
+
+fn decode_key32(encoded: &str) -> Result<[u8; KEY_LEN], ()> {
     let trimmed = encoded.trim();
+    // Check 64-char hex first because it is also valid 48-byte base64.
     let bytes = if trimmed.len() == KEY_LEN * 2 && trimmed.bytes().all(|b| b.is_ascii_hexdigit()) {
-        hex::decode(trimmed).map_err(|_| {
-            AppError::bad_request(
-                "invalid_public_key",
-                "public_key must be a 32-byte Ed25519 key (base64 or 64-char hex)",
-            )
-        })?
+        hex::decode(trimmed).map_err(|_| ())?
     } else {
-        general_purpose::STANDARD
-            .decode(trimmed)
-            .or_else(|_| general_purpose::URL_SAFE_NO_PAD.decode(trimmed))
-            .or_else(|_| general_purpose::STANDARD_NO_PAD.decode(trimmed))
-            .map_err(|_| {
-                AppError::bad_request(
-                    "invalid_public_key",
-                    "public_key must be a 32-byte Ed25519 key (base64 or 64-char hex)",
-                )
-            })?
+        decode_b64_any(trimmed).ok_or(())?
     };
-    let arr: [u8; 32] = bytes.try_into().map_err(|_| {
+    bytes.try_into().map_err(|_| ())
+}
+
+/// Parses and validates an Ed25519 public key (32-byte base64 or 64-char hex),
+/// returning its normalized standard-base64 form.
+pub fn normalize_ed25519_public_key(encoded: &str) -> AppResult<String> {
+    let arr = decode_key32(encoded).map_err(|_| {
         AppError::bad_request(
             "invalid_public_key",
-            "Ed25519 public_key must decode to exactly 32 bytes",
+            "public_key must be a 32-byte Ed25519 key (base64 or 64-char hex)",
         )
     })?;
     ed25519_dalek::VerifyingKey::from_bytes(&arr).map_err(|_| {
@@ -300,17 +283,11 @@ pub fn verify_ed25519_signature(public_key_b64: &str, message: &[u8], signature_
     let Ok(vk) = VerifyingKey::from_bytes(&pk_arr) else {
         return false;
     };
-    let sig_trimmed = signature_b64.trim();
-    let Ok(sig_bytes) = general_purpose::STANDARD
-        .decode(sig_trimmed)
-        .or_else(|_| general_purpose::URL_SAFE_NO_PAD.decode(sig_trimmed))
-        .or_else(|_| general_purpose::STANDARD_NO_PAD.decode(sig_trimmed))
-    else {
+    let Some(sig_bytes) = decode_b64_any(signature_b64.trim()) else {
         return false;
     };
     let Ok(sig_arr): Result<[u8; 64], _> = sig_bytes.try_into() else {
         return false;
     };
-    let sig = Signature::from_bytes(&sig_arr);
-    vk.verify(message, &sig).is_ok()
+    vk.verify(message, &Signature::from_bytes(&sig_arr)).is_ok()
 }

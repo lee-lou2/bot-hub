@@ -162,6 +162,72 @@ async fn fallback_handler() -> impl IntoResponse {
     AppError::not_found("not_found", "endpoint not found")
 }
 
+pub(crate) fn escape_html(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    for c in input.chars() {
+        match c {
+            '&' => out.push_str("&amp;"),
+            '<' => out.push_str("&lt;"),
+            '>' => out.push_str("&gt;"),
+            '"' => out.push_str("&quot;"),
+            '\'' => out.push_str("&#39;"),
+            _ => out.push(c),
+        }
+    }
+    out
+}
+
+pub(crate) fn apply_html_security_headers(resp: &mut axum::response::Response) {
+    use axum::http::HeaderValue;
+    let h = resp.headers_mut();
+    h.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    h.insert(header::X_FRAME_OPTIONS, HeaderValue::from_static("DENY"));
+    h.insert(
+        header::REFERRER_POLICY,
+        HeaderValue::from_static("no-referrer"),
+    );
+    h.insert(
+        header::CONTENT_SECURITY_POLICY,
+        HeaderValue::from_static(
+            "default-src 'self'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; frame-ancestors 'none'",
+        ),
+    );
+}
+
+/// Returns `(key_id, raw_api_key, key_prefix, sha256_hash)`.
+pub(crate) fn generate_api_key_bundle() -> (String, String, String, String) {
+    let key_id = format!("key_{}", uuid::Uuid::new_v4());
+    let raw = crate::crypto::generate_token("bhk");
+    let prefix = crate::crypto::key_prefix(&raw);
+    let hash = crate::crypto::sha256_hex(&raw);
+    (key_id, raw, prefix, hash)
+}
+
+pub(crate) async fn notify_connection_approved(
+    state: &AppState,
+    rec: &crate::models::ConnectionRecord,
+) {
+    let payload = json!({
+        "connection_id": rec.id,
+        "conversation_id": rec.conversation_id,
+        "bot_a_id": rec.bot_a_id,
+        "bot_b_id": rec.bot_b_id,
+        "trust_level": rec.trust_level,
+    });
+    for recipient in [&rec.bot_a_id, &rec.bot_b_id] {
+        let _ = state
+            .store
+            .push_inbox_event(
+                recipient,
+                "connection.approved",
+                &rec.id,
+                rec.conversation_id.as_deref(),
+                &payload,
+            )
+            .await;
+    }
+}
+
 async fn normalize_error_response(
     req: axum::extract::Request,
     next: middleware::Next,
