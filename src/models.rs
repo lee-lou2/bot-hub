@@ -135,6 +135,7 @@ pub fn validate_scopes(scopes: &[String]) -> AppResult<Vec<String>> {
     const ALLOWED: &[&str] = &[
         "bot:all",
         "bots:read",
+        "bots:write",
         "keys:write",
         "connections:read",
         "connections:write",

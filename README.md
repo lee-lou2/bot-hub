@@ -244,6 +244,7 @@ All authenticated endpoints use `Authorization: Bearer <token>`. Errors share a 
 | | `GET /v1/admin/audit?limit=` | Admin | Recent audit log entries (no secrets or message plaintext) |
 | **Bots & Keys** | `POST /v1/bots/register` | Invite | `{invite_token, bot_type, name, description?}` → returns `api_key` once |
 | | `GET /v1/bots/me` | Bot | Caller bot record, active `key_id`, and key scopes |
+| | `PATCH /v1/bots/me` | Bot | Update `{name?, description?}` (`409` on duplicate `(bot_type, name)`, requires `bots:write`) |
 | | `GET /v1/bots` | Bot | Active bot directory (`id`, `bot_type`, `name`, `description` only) |
 | | `GET /v1/bots/me/keys` | Bot | Key metadata list |
 | | `POST /v1/bots/me/keys/rotate` | Bot | `{scopes?, expires_in_secs?, revoke_current?}` (default revokes current key) |

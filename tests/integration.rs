@@ -2529,3 +2529,133 @@ async fn test_24_legacy_schema_migration_preserves_data() {
     assert_eq!(c1.trust_level, "strict");
     assert_eq!(c1.status, "active");
 }
+
+#[tokio::test]
+async fn test_25_update_bot_profile_and_duplicate_conflict() {
+    let h = TestHarness::start().await;
+    let a = h.register_bot("agent", "alpha").await;
+    let b = h.register_bot("agent", "beta").await;
+    let _c = h.register_bot("worker", "gamma").await;
+    let (_conn_id, conv_id) = h.connect_direct(&a, &b).await;
+
+    // Empty body -> 400
+    let r = h
+        .client
+        .patch(h.url("/v1/bots/me"))
+        .bearer_auth(&a.api_key)
+        .json(&json!({}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status(), StatusCode::BAD_REQUEST);
+    assert_eq!(
+        r.json::<Value>().await.unwrap()["error"]["code"],
+        "empty_update"
+    );
+
+    // Invalid name -> 400
+    let r = h
+        .client
+        .patch(h.url("/v1/bots/me"))
+        .bearer_auth(&a.api_key)
+        .json(&json!({ "name": "   " }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status(), StatusCode::BAD_REQUEST);
+
+    // Duplicate (bot_type, name) -> 409
+    let r = h
+        .client
+        .patch(h.url("/v1/bots/me"))
+        .bearer_auth(&a.api_key)
+        .json(&json!({ "name": "beta" }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status(), StatusCode::CONFLICT);
+    assert_eq!(
+        r.json::<Value>().await.unwrap()["error"]["code"],
+        "bot_already_exists"
+    );
+
+    // Same name as another bot_type is allowed (gamma)
+    let r = h
+        .client
+        .patch(h.url("/v1/bots/me"))
+        .bearer_auth(&a.api_key)
+        .json(&json!({ "name": "gamma", "description": "updated desc" }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status(), StatusCode::OK);
+    let v: Value = r.json().await.unwrap();
+    assert_eq!(v["bot"]["name"], "gamma");
+    assert_eq!(v["bot"]["description"], "updated desc");
+
+    // Idempotent rename to own current name + clearing description with null
+    let r = h
+        .client
+        .patch(h.url("/v1/bots/me"))
+        .bearer_auth(&a.api_key)
+        .json(&json!({ "name": "gamma", "description": null }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status(), StatusCode::OK);
+    let v: Value = r.json().await.unwrap();
+    assert_eq!(v["bot"]["name"], "gamma");
+    assert!(v["bot"]["description"].is_null());
+
+    // Conversation member list reflects updated name and existing key still works
+    let conv: Value = h
+        .client
+        .get(h.url(&format!("/v1/conversations/{conv_id}")))
+        .bearer_auth(&b.api_key)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert!(conv["conversation"]["members"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|m| m["bot_id"] == a.id && m["name"] == "gamma"));
+
+    // Read-only scope key cannot PATCH /v1/bots/me -> 403
+    let ro: Value = h
+        .client
+        .post(h.url("/v1/bots/me/keys/rotate"))
+        .bearer_auth(&a.api_key)
+        .json(&json!({ "scopes": ["bots:read"], "revoke_current": false }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let ro_key = ro["api_key"].as_str().unwrap();
+    let r = h
+        .client
+        .patch(h.url("/v1/bots/me"))
+        .bearer_auth(ro_key)
+        .json(&json!({ "name": "blocked" }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status(), StatusCode::FORBIDDEN);
+
+    // Guide & llms.txt document PATCH /v1/bots/me
+    let llms = h
+        .client
+        .get(h.url("/llms.txt"))
+        .send()
+        .await
+        .unwrap()
+        .text()
+        .await
+        .unwrap();
+    assert!(llms.contains("PATCH /v1/bots/me"));
+}

@@ -17,7 +17,7 @@ use crate::{
         DEFAULT_BOT_SCOPE,
     },
     state::AppState,
-    store::{CreateApiKeyInput, RegisterBotInput},
+    store::{CreateApiKeyInput, RegisterBotInput, UpdateBotProfileInput},
 };
 
 #[derive(Deserialize)]
@@ -114,6 +114,65 @@ pub async fn get_me(auth: BotAuth) -> Json<serde_json::Value> {
         "key_id": auth.key_id,
         "scopes": auth.scopes,
     }))
+}
+
+fn deserialize_some<'de, T, D>(deserializer: D) -> Result<Option<T>, D::Error>
+where
+    T: Deserialize<'de>,
+    D: serde::Deserializer<'de>,
+{
+    Deserialize::deserialize(deserializer).map(Some)
+}
+
+#[derive(Deserialize)]
+pub struct UpdateMeReq {
+    pub name: Option<String>,
+    #[serde(default, deserialize_with = "deserialize_some")]
+    pub description: Option<Option<String>>,
+}
+
+pub async fn update_me(
+    auth: BotAuth,
+    State(state): State<AppState>,
+    AppJson(req): AppJson<UpdateMeReq>,
+) -> AppResult<Json<serde_json::Value>> {
+    auth.require_scope("bots:write")?;
+    if req.name.is_none() && req.description.is_none() {
+        return Err(AppError::bad_request(
+            "empty_update",
+            "provide at least one of name or description",
+        ));
+    }
+    let name = req.name.as_deref().map(validate_name).transpose()?;
+    let description = req
+        .description
+        .map(|inner| validate_description(inner.as_deref()))
+        .transpose()?;
+
+    let updated = state
+        .store
+        .update_bot_profile(UpdateBotProfileInput {
+            bot_id: auth.bot.id.clone(),
+            name,
+            description,
+        })
+        .await?;
+
+    state
+        .record_audit(NewAuditLog {
+            actor_type: "bot".to_string(),
+            actor_id: Some(auth.bot.id),
+            action: "bot.profile_updated".to_string(),
+            target_type: Some("bot".to_string()),
+            target_id: Some(updated.id.clone()),
+            detail: Some(json!({
+                "name": updated.name,
+                "has_description": updated.description.is_some(),
+            })),
+        })
+        .await;
+
+    Ok(Json(json!({ "bot": updated })))
 }
 
 pub async fn get_pending(

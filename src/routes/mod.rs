@@ -42,7 +42,7 @@ pub fn build_router(state: AppState) -> Router {
         .route("/admin/audit", get(admin::list_audit))
         // Bots & Keys & Blocks
         .route("/bots/register", post(bots::register_bot))
-        .route("/bots/me", get(bots::get_me))
+        .route("/bots/me", get(bots::get_me).patch(bots::update_me))
         .route("/bots/{bot_id}/pending", get(bots::get_pending))
         .route("/bots", get(bots::list_bots))
         .route("/bots/me/keys", get(bots::list_my_keys))

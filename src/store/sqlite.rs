@@ -19,7 +19,7 @@ use crate::{
     store::{
         ApproveOutcome, CreateApiKeyInput, CreateConnectionInput, CreateInviteInput,
         DisableBotOutcome, InsertMessageInput, InsertMessageOutcome, RegisterBotDirectInput,
-        RegisterBotInput, Store,
+        RegisterBotInput, Store, UpdateBotProfileInput,
     },
 };
 
@@ -626,6 +626,68 @@ impl Store for SqliteStore {
                 .map_err(db_err)?;
             tx.commit().map_err(db_err)?;
             Ok(bot)
+        })
+        .await
+    }
+
+    async fn update_bot_profile(&self, input: UpdateBotProfileInput) -> AppResult<BotRecord> {
+        self.with_conn(move |conn| {
+            let tx = conn
+                .transaction_with_behavior(TransactionBehavior::Immediate)
+                .map_err(db_err)?;
+            let current = tx
+                .query_row(
+                    &format!("{SELECT_BOT} WHERE id = ?1"),
+                    params![input.bot_id],
+                    row_bot,
+                )
+                .optional()
+                .map_err(db_err)?
+                .ok_or_else(|| AppError::not_found("bot_not_found", "bot not found"))?;
+            let new_name = input.name.unwrap_or_else(|| current.name.clone());
+            let new_desc = input
+                .description
+                .unwrap_or_else(|| current.description.clone());
+            if new_name != current.name {
+                let dup: Option<String> = tx
+                    .query_row(
+                        "SELECT id FROM bots WHERE bot_type = ?1 AND name = ?2 AND id != ?3 LIMIT 1",
+                        params![current.bot_type, new_name, current.id],
+                        |r| r.get(0),
+                    )
+                    .optional()
+                    .map_err(db_err)?;
+                if dup.is_some() {
+                    return Err(AppError::conflict(
+                        "bot_already_exists",
+                        "a bot with the same bot_type and name already exists",
+                    ));
+                }
+            }
+            tx.execute(
+                "UPDATE bots SET name = ?1, description = ?2 WHERE id = ?3",
+                params![new_name, new_desc, current.id],
+            )
+            .map_err(|e| match e {
+                rusqlite::Error::SqliteFailure(fe, _)
+                    if fe.code == rusqlite::ErrorCode::ConstraintViolation =>
+                {
+                    AppError::conflict(
+                        "bot_already_exists",
+                        "a bot with the same bot_type and name already exists",
+                    )
+                }
+                other => db_err(other),
+            })?;
+            let updated = tx
+                .query_row(
+                    &format!("{SELECT_BOT} WHERE id = ?1"),
+                    params![current.id],
+                    row_bot,
+                )
+                .map_err(db_err)?;
+            tx.commit().map_err(db_err)?;
+            Ok(updated)
         })
         .await
     }

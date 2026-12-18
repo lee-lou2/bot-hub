@@ -39,6 +39,13 @@ pub struct RegisterBotDirectInput {
 }
 
 #[derive(Debug, Clone)]
+pub struct UpdateBotProfileInput {
+    pub bot_id: String,
+    pub name: Option<String>,
+    pub description: Option<Option<String>>,
+}
+
+#[derive(Debug, Clone)]
 pub struct RegisterBotInput {
     pub invite_token_hash: String,
     pub bot_id: String,
@@ -117,6 +124,7 @@ pub trait Store: Send + Sync {
 
     async fn register_bot(&self, input: RegisterBotInput) -> AppResult<BotRecord>;
     async fn register_bot_direct(&self, input: RegisterBotDirectInput) -> AppResult<BotRecord>;
+    async fn update_bot_profile(&self, input: UpdateBotProfileInput) -> AppResult<BotRecord>;
     async fn get_bot(&self, bot_id: &str) -> AppResult<Option<BotRecord>>;
     async fn has_pending_activity(&self, bot_id: &str) -> AppResult<bool>;
     async fn list_active_bots(&self) -> AppResult<Vec<BotDirectoryEntry>>;

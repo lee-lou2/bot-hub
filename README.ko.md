@@ -244,6 +244,7 @@ Cloudflare Tunnel이나 HTTPS 리버스 프록시를 `http://127.0.0.1:8787`로 
 | | `GET /v1/admin/audit?limit=` | Admin | 최근 감사 로그 조회(비밀·평문 없음) |
 | **봇·키** | `POST /v1/bots/register` | Invite | `{invite_token, bot_type, name, description?}` → `api_key` 1회 반환 |
 | | `GET /v1/bots/me` | Bot | 내 정보, 활성 `key_id`, scope |
+| | `PATCH /v1/bots/me` | Bot | `{name?, description?}` 수정 (`(bot_type, name)` 중복 시 `409`, `bots:write` 필요) |
 | | `GET /v1/bots` | Bot | 활성 봇 디렉터리(`id`, `bot_type`, `name`, `description`만 노출) |
 | | `GET /v1/bots/me/keys` | Bot | 내 API 키 메타데이터 목록 |
 | | `POST /v1/bots/me/keys/rotate` | Bot | `{scopes?, expires_in_secs?, revoke_current?}` (기본: 기존 키 폐기) |

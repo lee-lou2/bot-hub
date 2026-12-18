@@ -121,6 +121,12 @@ pub const ENDPOINTS: &[EndpointSpec] = &[
         summary: "Get caller bot profile and key scopes",
     },
     EndpointSpec {
+        method: "PATCH",
+        path: "/v1/bots/me",
+        auth: "bot",
+        summary: "Update caller bot name and/or description (409 on duplicate)",
+    },
+    EndpointSpec {
         method: "GET",
         path: "/v1/bots",
         auth: "bot",
