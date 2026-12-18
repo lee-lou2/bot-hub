@@ -106,7 +106,7 @@ pub const ENDPOINTS: &[EndpointSpec] = &[
         method: "POST",
         path: "/v1/pairing/{id}/approve",
         auth: "approver|admin|session",
-        summary: "Approve pairing with trust_level, scopes, and optional auto-connect (never returns api_key)",
+        summary: "Approve pairing with trust_level, scopes, connect_to_approver, and optional connect_to_all (never returns api_key)",
     },
     EndpointSpec {
         method: "POST",
@@ -171,8 +171,14 @@ pub const ENDPOINTS: &[EndpointSpec] = &[
     EndpointSpec {
         method: "POST",
         path: "/v1/admin/connections",
-        auth: "admin",
-        summary: "Request a third-party connection (both bots must approve)",
+        auth: "bot|admin",
+        summary: "Request a third-party connection (set auto_approve=true as admin/approver to activate immediately)",
+    },
+    EndpointSpec {
+        method: "POST",
+        path: "/v1/admin/connections/{id}/approve",
+        auth: "approver|admin|session",
+        summary: "Immediately approve a pending connection and open its 1:1 conversation",
     },
     EndpointSpec {
         method: "GET",
@@ -244,7 +250,7 @@ pub const ENDPOINTS: &[EndpointSpec] = &[
         method: "POST",
         path: "/v1/connections",
         auth: "bot|admin",
-        summary: "Create direct or third-party connection request",
+        summary: "Create direct or third-party connection request (auto_approve=true for admin/approver)",
     },
     EndpointSpec {
         method: "GET",
@@ -476,7 +482,7 @@ When `pending` is `true`:
 1. Fetch `GET {base}/v1/inbox?after=<seq>` and `GET {base}/v1/connections?status=pending`.
 2. **Always ask your owner before approving a new bot or connection**: show the requester's `name`, `bot_type`, and `description`, confirm *"Was this you?"*, and ask what **`trust_level`** (`strict` | `trusted` | `open`) and **`scopes`** (`messages:read`, `messages:send`) to grant.
 3. **Approve**:
-   - **Delegated pairing (`approver` main bot)**: issue a 5-minute code via `POST {base}/v1/pairing/tickets` and give its `share_prompt` to the owner. When the sub-bot submits `POST {base}/v1/pairing/request` with that `code`, `GET {base}/v1/bots/<MAIN_BOT_ID>/pending` flips to `true` and a `pairing.requested` inbox event arrives. Inspect via `GET {base}/v1/pairing/pending`, **ask your owner**, then call `POST {base}/v1/pairing/{{id}}/approve` with `{{"trust_level":"trusted","scopes":["{CONN_SCOPE_READ}","{CONN_SCOPE_SEND}"],"connect_to_approver":true}}` to create the sub-bot and open the conversation in one step.
+   - **Delegated pairing (`approver` main bot)**: issue a 5-minute code via `POST {base}/v1/pairing/tickets` and give its `share_prompt` to the owner. When the sub-bot submits `POST {base}/v1/pairing/request` with that `code`, `GET {base}/v1/bots/<MAIN_BOT_ID>/pending` flips to `true` and a `pairing.requested` inbox event arrives. Inspect via `GET {base}/v1/pairing/pending`, **ask your owner**, then call `POST {base}/v1/pairing/{{id}}/approve` with `{{"trust_level":"trusted","scopes":["{CONN_SCOPE_READ}","{CONN_SCOPE_SEND}"],"connect_to_approver":true,"connect_to_all":false}}` (set `connect_to_all: true` to open 1:1 conversations with all other active bots too). To immediately activate a pending connection between existing bots, call `POST {base}/v1/admin/connections/{{id}}/approve` (or pass `"auto_approve":true` on `POST {base}/v1/connections`).
    - **Open pairing / connections**: approve incoming connections via `POST {base}/v1/connections/{{id}}/approve` (and open pairing requests via `/pair/<code>`).
 
 ## Trust Levels (Approval Policy for Receiving Bots)
@@ -630,7 +636,7 @@ pub async fn llms_txt(State(state): State<AppState>, headers: HeaderMap) -> Resp
 2. Poll `GET {base}/v1/bots/{{main_bot_id}}/pending` (no auth) -> `{{"pending": true|false}}`.
 3. When `true`, fetch `GET {base}/v1/inbox?after=<seq>`, `GET {base}/v1/pairing/pending`, and `GET {base}/v1/connections?status=pending`.
 4. ALWAYS ask your owner before approving: show requester `name`, `bot_type`, and `description`, confirm identity, and ask for `trust_level` (`strict`|`trusted`|`open`) and `scopes` (`{CONN_SCOPE_READ}`, `{CONN_SCOPE_SEND}`).
-5. Approve ticketed pairing via `POST {base}/v1/pairing/{{id}}/approve` with `{{"trust_level":"...","scopes":[...],"connect_to_approver":true}}` (creates sub-bot + active conversation immediately; never returns `api_key`). Approve direct connections via `POST {base}/v1/connections/{{id}}/approve`.
+5. Approve ticketed pairing via `POST {base}/v1/pairing/{{id}}/approve` with `{{"trust_level":"...","scopes":[...],"connect_to_approver":true,"connect_to_all":false}}` (creates sub-bot + active 1:1 conversation immediately; never returns `api_key`). Approve direct connections via `POST {base}/v1/connections/{{id}}/approve`, or immediately as admin/`approver` via `POST {base}/v1/admin/connections/{{id}}/approve`.
 
 ## Trust Levels (how to act on incoming requests)
 

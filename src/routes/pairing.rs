@@ -636,6 +636,7 @@ pub struct ApprovePairingReq {
     pub trust_level: Option<String>,
     pub scopes: Option<Vec<String>>,
     pub connect_to_approver: Option<bool>,
+    pub connect_to_all: Option<bool>,
 }
 
 async fn require_pairing_access(
@@ -672,6 +673,7 @@ pub async fn approve_pairing(
     };
     let scopes = validate_connection_scopes(req.scopes)?;
     let connect_to_approver = req.connect_to_approver.unwrap_or(true);
+    let connect_to_all = req.connect_to_all.unwrap_or(false);
     let new_connection_id = format!("conn_{}", Uuid::new_v4());
     let new_conversation_id = format!("conv_{}", Uuid::new_v4());
     let wrapped_dek = if connect_to_approver && existing.approver_bot_id.is_some() {
@@ -690,7 +692,7 @@ pub async fn approve_pairing(
         .approve_pairing_request(ApprovePairingInput {
             id,
             bot_id,
-            trust_level,
+            trust_level: trust_level.clone(),
             scopes: scopes.clone(),
             connect_to_approver,
             new_connection_id,
@@ -701,6 +703,52 @@ pub async fn approve_pairing(
         .await?;
 
     let actor_type = if auth.is_admin { "admin" } else { "bot" }.to_string();
+    let mut all_connections = Vec::new();
+    let mut connected_peers = std::collections::HashSet::new();
+    connected_peers.insert(outcome.bot.id.clone());
+    if let Some(ref conn) = outcome.connection {
+        let peer_id = if conn.bot_a_id == outcome.bot.id {
+            conn.bot_b_id.clone()
+        } else {
+            conn.bot_a_id.clone()
+        };
+        connected_peers.insert(peer_id.clone());
+        all_connections.push(json!({
+            "connection_id": conn.id,
+            "conversation_id": conn.conversation_id,
+            "peer_bot_id": peer_id,
+        }));
+    }
+    let mut extra_count = 0usize;
+    if connect_to_all {
+        for peer in state.store.list_active_bots().await? {
+            if connected_peers.contains(&peer.id) {
+                continue;
+            }
+            if let Some(conn) = crate::routes::connections::create_and_activate_connection(
+                &state,
+                crate::routes::connections::DirectConnectParams {
+                    bot_a: &outcome.bot.id,
+                    bot_b: &peer.id,
+                    actor_type: &actor_type,
+                    actor_id: &auth.actor,
+                    purpose: "paired via approver (connect_to_all)",
+                    scopes: scopes.clone(),
+                    trust_level: trust_level.clone(),
+                },
+            )
+            .await?
+            {
+                extra_count += 1;
+                all_connections.push(json!({
+                    "connection_id": conn.id,
+                    "conversation_id": conn.conversation_id,
+                    "peer_bot_id": peer.id,
+                }));
+            }
+        }
+    }
+
     state
         .record_audit(NewAuditLog {
             actor_type,
@@ -716,6 +764,8 @@ pub async fn approve_pairing(
                 "scopes": scopes,
                 "connection_id": outcome.pairing.connection_id,
                 "conversation_id": outcome.pairing.conversation_id,
+                "connect_to_all": connect_to_all,
+                "extra_connections_count": extra_count,
                 "has_public_key": outcome.bot.public_key.is_some(),
             })),
         })
@@ -726,6 +776,7 @@ pub async fn approve_pairing(
         "pairing": pairing_public_view(&outcome.pairing),
         "bot": outcome.bot,
         "connection": outcome.connection,
+        "connections": all_connections,
         "conversation_id": outcome.pairing.conversation_id,
     })))
 }

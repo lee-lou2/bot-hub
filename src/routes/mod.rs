@@ -47,6 +47,10 @@ pub fn build_router(state: AppState) -> Router {
         .route("/admin/bots/{id}/enable", post(admin::enable_bot))
         .route("/admin/bots/{id}/role", post(admin::set_bot_role))
         .route("/admin/connections", post(connections::create_connection))
+        .route(
+            "/admin/connections/{id}/approve",
+            post(connections::force_approve_connection),
+        )
         .route("/admin/audit", get(admin::list_audit))
         .route("/bots/register", post(bots::register_bot))
         .route("/bots/me", get(bots::get_me).patch(bots::update_me))

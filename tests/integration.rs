@@ -3546,3 +3546,307 @@ async fn test_28_approver_role_tickets_pending_and_auto_connect() {
         StatusCode::UNAUTHORIZED
     );
 }
+
+#[tokio::test]
+async fn test_29_connect_to_all_pairing_and_skips_disabled() {
+    let h = TestHarness::start_with_override(|cfg| {
+        cfg.rate_limit_per_min = 600;
+        cfg.rate_limit_burst = 200;
+    })
+    .await;
+
+    let main = h.register_bot("agent", "main").await;
+    h.client
+        .post(h.url(&format!("/v1/admin/bots/{}/role", main.id)))
+        .bearer_auth(&h.admin_token)
+        .json(&json!({ "role": "approver" }))
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap();
+    let peer1 = h.register_bot("worker", "peer-one").await;
+    let peer2 = h.register_bot("worker", "peer-two").await;
+    let disabled = h.register_bot("worker", "disabled-peer").await;
+    h.client
+        .post(h.url(&format!("/v1/admin/bots/{}/disable", disabled.id)))
+        .bearer_auth(&h.admin_token)
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap();
+
+    // 1. Default connect_to_all=false only connects to approver
+    let t1: Value = h
+        .client
+        .post(h.url("/v1/pairing/tickets"))
+        .bearer_auth(&main.api_key)
+        .json(&json!({}))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let r1: Value = h
+        .client
+        .post(h.url("/v1/pairing/request"))
+        .json(&json!({ "bot_type": "worker", "name": "solo-sub", "code": t1["code"] }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let a1: Value = h
+        .client
+        .post(h.url(&format!(
+            "/v1/pairing/{}/approve",
+            r1["pairing_id"].as_str().unwrap()
+        )))
+        .bearer_auth(&main.api_key)
+        .json(&json!({ "trust_level": "trusted", "scopes": ["messages:read", "messages:send"] }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(a1["connections"].as_array().unwrap().len(), 1);
+    let solo_id = a1["bot"]["id"].as_str().unwrap().to_string();
+
+    // 2. connect_to_all=true connects to all 4 active bots (main, peer1, peer2, solo_sub) and skips disabled
+    let t2: Value = h
+        .client
+        .post(h.url("/v1/pairing/tickets"))
+        .bearer_auth(&main.api_key)
+        .json(&json!({}))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let r2: Value = h
+        .client
+        .post(h.url("/v1/pairing/request"))
+        .json(&json!({ "bot_type": "worker", "name": "mesh-sub", "code": t2["code"] }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let a2: Value = h
+        .client
+        .post(h.url(&format!(
+            "/v1/pairing/{}/approve",
+            r2["pairing_id"].as_str().unwrap()
+        )))
+        .bearer_auth(&main.api_key)
+        .json(&json!({
+            "trust_level": "open",
+            "scopes": ["messages:read", "messages:send"],
+            "connect_to_all": true
+        }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let conns = a2["connections"].as_array().unwrap();
+    assert_eq!(conns.len(), 4);
+    let peers: std::collections::HashSet<&str> = conns
+        .iter()
+        .map(|c| c["peer_bot_id"].as_str().unwrap())
+        .collect();
+    assert!(peers.contains(main.id.as_str()));
+    assert!(peers.contains(peer1.id.as_str()));
+    assert!(peers.contains(peer2.id.as_str()));
+    assert!(peers.contains(solo_id.as_str()));
+    assert!(!peers.contains(disabled.id.as_str()));
+
+    // 3. mesh-sub can claim its key and exchange an encrypted message with peer1 immediately
+    let claim: Value = h
+        .client
+        .get(h.url(&format!(
+            "/v1/pairing/{}/status",
+            r2["pairing_id"].as_str().unwrap()
+        )))
+        .bearer_auth(r2["pairing_secret"].as_str().unwrap())
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let mesh_key = claim["api_key"].as_str().unwrap();
+    let conv_peer1 = conns
+        .iter()
+        .find(|c| c["peer_bot_id"].as_str() == Some(peer1.id.as_str()))
+        .unwrap()["conversation_id"]
+        .as_str()
+        .unwrap();
+    assert_eq!(
+        h.client
+            .post(h.url(&format!("/v1/conversations/{conv_peer1}/messages")))
+            .bearer_auth(mesh_key)
+            .json(&json!({ "body": "hello via mesh" }))
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::CREATED
+    );
+    let msgs: Value = h
+        .client
+        .get(h.url(&format!("/v1/conversations/{conv_peer1}/messages")))
+        .bearer_auth(&peer1.api_key)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(msgs["messages"][0]["body"], "hello via mesh");
+}
+
+#[tokio::test]
+async fn test_30_force_approve_and_auto_approve_connections() {
+    let h = TestHarness::start_with_override(|cfg| {
+        cfg.rate_limit_per_min = 600;
+        cfg.rate_limit_burst = 200;
+    })
+    .await;
+
+    let approver = h.register_bot("agent", "approver").await;
+    h.client
+        .post(h.url(&format!("/v1/admin/bots/{}/role", approver.id)))
+        .bearer_auth(&h.admin_token)
+        .json(&json!({ "role": "approver" }))
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap();
+    let a = h.register_bot("worker", "bot-a").await;
+    let b = h.register_bot("worker", "bot-b").await;
+    let c = h.register_bot("worker", "bot-c").await;
+
+    // 1. Member cannot pass auto_approve=true
+    assert_eq!(
+        h.client
+            .post(h.url("/v1/connections"))
+            .bearer_auth(&a.api_key)
+            .json(&json!({ "target_bot_id": b.id, "auto_approve": true }))
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::FORBIDDEN
+    );
+
+    // 2. Member creates pending connection a -> b; member gets 403 on force-approve
+    let pending: Value = h
+        .client
+        .post(h.url("/v1/connections"))
+        .bearer_auth(&a.api_key)
+        .json(&json!({ "target_bot_id": b.id, "trust_level": "open" }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let conn_ab = pending["connection"]["id"].as_str().unwrap();
+    assert_eq!(pending["connection"]["status"], "pending");
+
+    assert_eq!(
+        h.client
+            .post(h.url(&format!("/v1/admin/connections/{conn_ab}/approve")))
+            .bearer_auth(&c.api_key)
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::FORBIDDEN
+    );
+
+    // 3. Approver force-approves pending a <-> b
+    let approved: Value = h
+        .client
+        .post(h.url(&format!("/v1/admin/connections/{conn_ab}/approve")))
+        .bearer_auth(&approver.api_key)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(approved["became_active"], true);
+    assert_eq!(approved["connection"]["status"], "active");
+    let conv_ab = approved["connection"]["conversation_id"].as_str().unwrap();
+    assert_eq!(
+        h.client
+            .post(h.url(&format!("/v1/conversations/{conv_ab}/messages")))
+            .bearer_auth(&a.api_key)
+            .json(&json!({ "body": "activated" }))
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::CREATED
+    );
+
+    // Already-active connection returns 409 on repeat force-approve
+    assert_eq!(
+        h.client
+            .post(h.url(&format!("/v1/admin/connections/{conn_ab}/approve")))
+            .bearer_auth(&h.admin_token)
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::CONFLICT
+    );
+
+    // 4. Admin creates b <-> c with auto_approve=true in one call
+    let auto_res: Value = h
+        .client
+        .post(h.url("/v1/admin/connections"))
+        .bearer_auth(&h.admin_token)
+        .json(&json!({
+            "bot_a_id": b.id,
+            "bot_b_id": c.id,
+            "trust_level": "trusted",
+            "auto_approve": true
+        }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(auto_res["connection"]["status"], "active");
+    assert_eq!(auto_res["connection"]["trust_level"], "trusted");
+    assert!(auto_res["connection"]["conversation_id"].as_str().is_some());
+
+    // 5. Audit log records connection.force_approved
+    let audit: Value = h
+        .client
+        .get(h.url("/v1/admin/audit?limit=20"))
+        .bearer_auth(&h.admin_token)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert!(audit["audit_logs"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|e| e["action"] == "connection.force_approved" && e["target_id"] == conn_ab));
+}

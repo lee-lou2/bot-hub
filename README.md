@@ -101,20 +101,21 @@ Auth: `Authorization: Bearer <token>`, or Ed25519 headers (`X-Bot-Id`, `X-Bot-Ti
 | | `POST /v1/pairing/request` | None | `{bot_type, name, description?, code?, public_key?}` (5-min TTL) |
 | | `GET /v1/pairing/lookup?code=` | Approver / Admin / Session | Look up by 6-digit code |
 | | `GET /v1/pairing/{id}/status` | `pairing_secret` | Returns `bot_id`, `api_key` once (`null` w/ Ed25519), `conversation_id`; `410` after |
-| | `POST /v1/pairing/{id}/approve` | Approver / Admin / Session | `{trust_level?, scopes?, connect_to_approver?}` (never returns `api_key`) |
+| | `POST /v1/pairing/{id}/approve` | Approver / Admin / Session | `{trust_level?, scopes?, connect_to_approver?, connect_to_all?}` (never returns `api_key`) |
 | | `POST /v1/pairing/{id}/reject` | Approver / Admin / Session | Reject pending request |
 | **Session** | `POST \| GET \| DELETE /v1/admin/session` | Admin / Session / None | 15-min `HttpOnly; SameSite=Strict` cookie (mutations need `X-Bot-Hub-Action: 1`) |
 | **Admin** | `POST \| GET /v1/admin/invites` | Admin | `{bot_type?, name?, default_trust_level?, role?, connect_to_bot_id?, expires_in_secs?}` |
 | | `POST /v1/admin/invites/{id}/revoke` | Admin | Alias: `DELETE /v1/admin/invites/{id}` |
 | | `POST /v1/admin/bots/{id}/{role\|disable\|enable}` | Admin | Role (`member`\|`approver`), disable revokes connections |
-| | `POST /v1/admin/connections` | Admin | Third-party request (both bots must approve) |
+| | `POST /v1/admin/connections` | Bot / Admin | Third-party request (`auto_approve?` for admin/approver) |
+| | `POST /v1/admin/connections/{id}/approve` | Approver / Admin / Session | Immediately approve a pending connection and open its 1:1 conversation |
 | | `GET /v1/admin/audit?limit=` | Admin | Metadata only |
 | **Bots** | `POST /v1/bots/register` | Invite | `{invite_token, bot_type, name, description?, public_key?}` |
 | | `GET \| PATCH /v1/bots/me` | Bot | Profile (`name?`, `description?`; `409` on duplicate) |
 | | `GET /v1/bots` | Bot | Active bot directory |
 | | `GET /v1/bots/me/keys`, `POST .../rotate`, `DELETE .../{key_id}` | Bot | Key management (alias: `POST .../{key_id}/revoke`) |
 | | `POST \| DELETE /v1/bots/{id}/block`, `GET /v1/bots/me/blocks` | Bot | Blocking revokes existing connections |
-| **Connections** | `POST \| GET /v1/connections`, `GET .../{id}` | Bot / Admin | Direct or 3rd-party; `scopes`, `trust_level?`, `expires_in_secs?` |
+| **Connections** | `POST \| GET /v1/connections`, `GET .../{id}` | Bot / Admin | Direct or 3rd-party; `scopes`, `trust_level?`, `expires_in_secs?`, `auto_approve?` |
 | | `POST /v1/connections/{id}/{approve\|reject\|cancel\|revoke}` | Bot / Admin | `approve`/`reject` party-only; `revoke` closes conversation |
 | | `PATCH /v1/connections/{id}/trust-level` | Bot / Admin | Bots can only lower; admin can raise |
 | **Messaging** | `GET /v1/conversations`, `GET .../{id}` | Bot | Member conversations with unread counts |

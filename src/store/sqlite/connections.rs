@@ -209,6 +209,90 @@ impl SqliteStore {
         .await
     }
 
+    pub(super) async fn force_approve_connection(
+        &self,
+        conn_id: &str,
+        actor: &str,
+        new_conversation_id: &str,
+        wrapped_dek: &WrappedDek,
+    ) -> AppResult<ConnectionRecord> {
+        let conn_id = conn_id.to_string();
+        let actor = actor.to_string();
+        let new_conv_id = new_conversation_id.to_string();
+        let wrapped = wrapped_dek.clone();
+        self.with_conn(move |conn| {
+            let tx = conn
+                .transaction_with_behavior(TransactionBehavior::Immediate)
+                .map_err(db_err)?;
+            let rec = fetch_connection_tx(&tx, &conn_id)?.ok_or_else(|| {
+                AppError::not_found("connection_not_found", "connection not found")
+            })?;
+            let rec = expire_if_needed_tx(&tx, rec)?;
+            if rec.status == "expired" {
+                tx.commit().map_err(db_err)?;
+                return Err(AppError::conflict(
+                    "connection_expired",
+                    "connection request has expired",
+                ));
+            }
+            if rec.status != "pending" {
+                return Err(AppError::conflict(
+                    "invalid_connection_state",
+                    format!("cannot approve connection in status '{}'", rec.status),
+                ));
+            }
+            for bid in [&rec.bot_a_id, &rec.bot_b_id] {
+                let status: Option<String> = tx
+                    .query_row("SELECT status FROM bots WHERE id = ?1", params![bid], |r| {
+                        r.get(0)
+                    })
+                    .optional()
+                    .map_err(db_err)?;
+                if status.as_deref() != Some("active") {
+                    return Err(AppError::conflict(
+                        "bot_disabled",
+                        "both participating bots must be active",
+                    ));
+                }
+            }
+            if is_blocked_tx(&tx, &rec.bot_a_id, &rec.bot_b_id)? {
+                return Err(AppError::forbidden(
+                    "bot_blocked",
+                    "cannot approve connection because a block is active",
+                ));
+            }
+
+            let now = now_rfc3339();
+            open_direct_conversation_tx(
+                &tx,
+                &new_conv_id,
+                &rec.id,
+                &wrapped,
+                &rec.bot_a_id,
+                &rec.bot_b_id,
+                &now,
+            )?;
+            tx.execute(
+                "UPDATE connections
+                 SET approved_a_at = COALESCE(approved_a_at, ?1),
+                     approved_b_at = COALESCE(approved_b_at, ?1),
+                     status = 'active',
+                     conversation_id = ?2,
+                     resolved_at = ?1,
+                     resolved_by = ?3,
+                     updated_at = ?1
+                 WHERE id = ?4",
+                params![now, new_conv_id, actor, rec.id],
+            )
+            .map_err(db_err)?;
+            let final_rec = fetch_connection_tx(&tx, &rec.id)?
+                .ok_or_else(|| AppError::internal("connection disappeared"))?;
+            tx.commit().map_err(db_err)?;
+            Ok(final_rec)
+        })
+        .await
+    }
+
     pub(super) async fn reject_connection(
         &self,
         conn_id: &str,

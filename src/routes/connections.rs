@@ -8,12 +8,12 @@ use serde_json::json;
 use uuid::Uuid;
 
 use crate::{
-    auth::{BotAuth, CallerAuth},
+    auth::{ApproverOrAdminAuth, BotAuth, CallerAuth},
     error::{AppError, AppJson, AppResult},
     events::LiveEvent,
     models::{
         canonical_pair, stricter_trust, validate_connection_scopes, validate_trust_level,
-        NewAuditLog,
+        ConnectionRecord, NewAuditLog, ROLE_APPROVER,
     },
     state::AppState,
     store::CreateConnectionInput,
@@ -28,6 +28,7 @@ pub struct CreateConnectionReq {
     pub scopes: Option<Vec<String>>,
     pub trust_level: Option<String>,
     pub expires_in_secs: Option<i64>,
+    pub auto_approve: Option<bool>,
 }
 
 pub async fn create_connection(
@@ -122,14 +123,23 @@ pub async fn create_connection(
             "expires_in_secs must be between 1 and 7776000",
         ));
     }
-    let expires_at = crate::models::expires_in_rfc3339(ttl);
+    let auto_approve = req.auto_approve.unwrap_or(false);
+    let can_auto_approve = matches!(&caller, CallerAuth::Admin)
+        || matches!(&caller, CallerAuth::Bot(b) if b.bot.role == ROLE_APPROVER);
+    if auto_approve && !can_auto_approve {
+        return Err(AppError::forbidden(
+            "approver_required",
+            "only an admin or approver bot can auto-approve connections",
+        ));
+    }
 
+    let expires_at = crate::models::expires_in_rfc3339(ttl);
     let (canon_a, canon_b) = canonical_pair(&raw_a, &raw_b);
-    let pre_approve_a = req_type == "bot" && req_id == canon_a;
-    let pre_approve_b = req_type == "bot" && req_id == canon_b;
+    let pre_approve_a = auto_approve || (req_type == "bot" && req_id == canon_a);
+    let pre_approve_b = auto_approve || (req_type == "bot" && req_id == canon_b);
 
     let conn_id = format!("conn_{}", Uuid::new_v4());
-    let rec = state
+    let created = state
         .store
         .create_connection(CreateConnectionInput {
             id: conn_id,
@@ -146,39 +156,51 @@ pub async fn create_connection(
         })
         .await?;
 
-    let event_payload = json!({
-        "connection_id": rec.id,
-        "bot_a_id": rec.bot_a_id,
-        "bot_b_id": rec.bot_b_id,
-        "requested_by_type": rec.requested_by_type,
-        "requested_by_id": rec.requested_by_id,
-        "purpose": rec.purpose,
-        "trust_level": rec.trust_level,
-    });
-    if rec.approved_a_at.is_none() {
-        let _ = state
-            .store
-            .push_inbox_event(
-                &rec.bot_a_id,
-                "connection.requested",
-                &rec.id,
-                None,
-                &event_payload,
-            )
-            .await;
-    }
-    if rec.approved_b_at.is_none() {
-        let _ = state
-            .store
-            .push_inbox_event(
-                &rec.bot_b_id,
-                "connection.requested",
-                &rec.id,
-                None,
-                &event_payload,
-            )
-            .await;
-    }
+    let rec = if auto_approve {
+        let actor = if req_type == "admin" {
+            "admin:bearer".to_string()
+        } else {
+            format!("bot:{req_id}")
+        };
+        let activated = activate_connection(&state, &created.id, &actor).await?;
+        crate::routes::notify_connection_approved(&state, &activated).await;
+        activated
+    } else {
+        let event_payload = json!({
+            "connection_id": created.id,
+            "bot_a_id": created.bot_a_id,
+            "bot_b_id": created.bot_b_id,
+            "requested_by_type": created.requested_by_type,
+            "requested_by_id": created.requested_by_id,
+            "purpose": created.purpose,
+            "trust_level": created.trust_level,
+        });
+        if created.approved_a_at.is_none() {
+            let _ = state
+                .store
+                .push_inbox_event(
+                    &created.bot_a_id,
+                    "connection.requested",
+                    &created.id,
+                    None,
+                    &event_payload,
+                )
+                .await;
+        }
+        if created.approved_b_at.is_none() {
+            let _ = state
+                .store
+                .push_inbox_event(
+                    &created.bot_b_id,
+                    "connection.requested",
+                    &created.id,
+                    None,
+                    &event_payload,
+                )
+                .await;
+        }
+        created
+    };
 
     state
         .record_audit(NewAuditLog {
@@ -190,12 +212,72 @@ pub async fn create_connection(
             detail: Some(json!({
                 "bot_a_id": rec.bot_a_id,
                 "bot_b_id": rec.bot_b_id,
+                "auto_approved": auto_approve,
+                "conversation_id": rec.conversation_id,
                 "third_party": rec.approved_a_at.is_none() && rec.approved_b_at.is_none(),
             })),
         })
         .await;
 
     Ok((StatusCode::CREATED, Json(json!({ "connection": rec }))))
+}
+
+async fn activate_connection(
+    state: &AppState,
+    conn_id: &str,
+    actor: &str,
+) -> AppResult<ConnectionRecord> {
+    let new_conv_id = format!("conv_{}", Uuid::new_v4());
+    let wrapped_dek = state.key_master().generate_wrapped_dek(&new_conv_id)?;
+    state
+        .store
+        .force_approve_connection(conn_id, actor, &new_conv_id, &wrapped_dek)
+        .await
+}
+
+pub(crate) struct DirectConnectParams<'a> {
+    pub bot_a: &'a str,
+    pub bot_b: &'a str,
+    pub actor_type: &'a str,
+    pub actor_id: &'a str,
+    pub purpose: &'a str,
+    pub scopes: Vec<String>,
+    pub trust_level: String,
+}
+
+pub(crate) async fn create_and_activate_connection(
+    state: &AppState,
+    p: DirectConnectParams<'_>,
+) -> AppResult<Option<ConnectionRecord>> {
+    let (canon_a, canon_b) = canonical_pair(p.bot_a, p.bot_b);
+    let expires_at = crate::models::expires_in_rfc3339(state.config.default_connection_ttl_secs);
+    let created = match state
+        .store
+        .create_connection(CreateConnectionInput {
+            id: format!("conn_{}", Uuid::new_v4()),
+            bot_a_id: canon_a,
+            bot_b_id: canon_b,
+            requested_by_type: p.actor_type.to_string(),
+            requested_by_id: p.actor_id.to_string(),
+            purpose: Some(p.purpose.to_string()),
+            scopes: p.scopes,
+            trust_level: p.trust_level,
+            pre_approve_a: true,
+            pre_approve_b: true,
+            expires_at,
+        })
+        .await
+    {
+        Ok(rec) => rec,
+        Err(AppError::Api {
+            code: "connection_exists",
+            ..
+        }) => return Ok(None),
+        Err(e) => return Err(e),
+    };
+    let activated = activate_connection(state, &created.id, p.actor_id).await?;
+    crate::routes::notify_connection_approved(state, &activated).await;
+    Ok(Some(activated))
 }
 
 #[derive(Deserialize)]
@@ -297,6 +379,35 @@ pub async fn approve_connection(
     Ok(Json(json!({
         "connection": rec.into_view(&auth.bot.id),
         "became_active": outcome.became_active,
+    })))
+}
+
+pub async fn force_approve_connection(
+    auth: ApproverOrAdminAuth,
+    State(state): State<AppState>,
+    Path(conn_id): Path<String>,
+) -> AppResult<Json<serde_json::Value>> {
+    let rec = activate_connection(&state, &conn_id, &auth.actor).await?;
+    crate::routes::notify_connection_approved(&state, &rec).await;
+
+    state
+        .record_audit(NewAuditLog {
+            actor_type: if auth.is_admin { "admin" } else { "bot" }.to_string(),
+            actor_id: Some(auth.actor),
+            action: "connection.force_approved".to_string(),
+            target_type: Some("connection".to_string()),
+            target_id: Some(rec.id.clone()),
+            detail: Some(json!({
+                "bot_a_id": rec.bot_a_id,
+                "bot_b_id": rec.bot_b_id,
+                "conversation_id": rec.conversation_id,
+            })),
+        })
+        .await;
+
+    Ok(Json(json!({
+        "connection": rec,
+        "became_active": true,
     })))
 }
 

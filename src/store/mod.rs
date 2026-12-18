@@ -207,6 +207,13 @@ pub trait Store: Send + Sync {
         new_conversation_id: &str,
         wrapped_dek: &WrappedDek,
     ) -> AppResult<ApproveOutcome>;
+    async fn force_approve_connection(
+        &self,
+        conn_id: &str,
+        actor: &str,
+        new_conversation_id: &str,
+        wrapped_dek: &WrappedDek,
+    ) -> AppResult<ConnectionRecord>;
     async fn reject_connection(
         &self,
         conn_id: &str,

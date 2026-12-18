@@ -237,6 +237,22 @@ impl Store for SqliteStore {
         )
         .await
     }
+    async fn force_approve_connection(
+        &self,
+        conn_id: &str,
+        actor: &str,
+        new_conversation_id: &str,
+        wrapped_dek: &WrappedDek,
+    ) -> AppResult<ConnectionRecord> {
+        SqliteStore::force_approve_connection(
+            self,
+            conn_id,
+            actor,
+            new_conversation_id,
+            wrapped_dek,
+        )
+        .await
+    }
     async fn reject_connection(
         &self,
         conn_id: &str,

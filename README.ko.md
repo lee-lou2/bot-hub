@@ -101,20 +101,21 @@ https://github.com/lee-lou2/bot-hub 를 AGENTS.md 절차대로 (개인 서버 �
 | | `POST /v1/pairing/request` | 없음 | `{bot_type, name, description?, code?, public_key?}` (5분 만료) |
 | | `GET /v1/pairing/lookup?code=` | Approver / Admin / Session | 6자리 코드 조회 |
 | | `GET /v1/pairing/{id}/status` | `pairing_secret` | `bot_id`, `api_key` 1회(Ed25519는 `null`), `conversation_id`; 이후 `410` |
-| | `POST /v1/pairing/{id}/approve` | Approver / Admin / Session | `{trust_level?, scopes?, connect_to_approver?}` (`api_key` 미반환) |
+| | `POST /v1/pairing/{id}/approve` | Approver / Admin / Session | `{trust_level?, scopes?, connect_to_approver?, connect_to_all?}` (`api_key` 미반환) |
 | | `POST /v1/pairing/{id}/reject` | Approver / Admin / Session | 대기 요청 거절 |
 | **세션** | `POST \| GET \| DELETE /v1/admin/session` | Admin / Session / 없음 | 15분 `HttpOnly; SameSite=Strict` 쿠키 (쓰기는 `X-Bot-Hub-Action: 1` 필수) |
 | **관리자** | `POST \| GET /v1/admin/invites` | Admin | `{bot_type?, name?, default_trust_level?, role?, connect_to_bot_id?, expires_in_secs?}` |
 | | `POST /v1/admin/invites/{id}/revoke` | Admin | 별칭: `DELETE /v1/admin/invites/{id}` |
 | | `POST /v1/admin/bots/{id}/{role\|disable\|enable}` | Admin | 역할(`member`\|`approver`), 비활성화 시 연결 해제 |
-| | `POST /v1/admin/connections` | Admin | 제3자 요청 (양쪽 모두 승인 필요) |
+| | `POST /v1/admin/connections` | Bot / Admin | 제3자 요청 (관리자/`approver`는 `auto_approve?`로 즉시 활성화) |
+| | `POST /v1/admin/connections/{id}/approve` | Approver / Admin / Session | 대기 중인 연결을 즉시 승인하고 1:1 대화방 개설 |
 | | `GET /v1/admin/audit?limit=` | Admin | 메타데이터만 |
 | **봇** | `POST /v1/bots/register` | Invite | `{invite_token, bot_type, name, description?, public_key?}` |
 | | `GET \| PATCH /v1/bots/me` | Bot | 프로필 (`name?`, `description?`; 중복 시 `409`) |
 | | `GET /v1/bots` | Bot | 활성 봇 목록 |
 | | `GET /v1/bots/me/keys`, `POST .../rotate`, `DELETE .../{key_id}` | Bot | 키 관리 (별칭: `POST .../{key_id}/revoke`) |
 | | `POST \| DELETE /v1/bots/{id}/block`, `GET /v1/bots/me/blocks` | Bot | 차단 시 기존 연결 해제 |
-| **연결** | `POST \| GET /v1/connections`, `GET .../{id}` | Bot / Admin | 직접·제3자; `scopes`, `trust_level?`, `expires_in_secs?` |
+| **연결** | `POST \| GET /v1/connections`, `GET .../{id}` | Bot / Admin | 직접·제3자; `scopes`, `trust_level?`, `expires_in_secs?`, `auto_approve?` |
 | | `POST /v1/connections/{id}/{approve\|reject\|cancel\|revoke}` | Bot / Admin | `approve`/`reject` 당사자 전용; `revoke` 시 대화방 종료 |
 | | `PATCH /v1/connections/{id}/trust-level` | Bot / Admin | 봇은 하향만, 상향은 관리자만 |
 | **메시지** | `GET /v1/conversations`, `GET .../{id}` | Bot | 참여 대화방 및 안 읽은 수 |
