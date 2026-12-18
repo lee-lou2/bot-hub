@@ -1,9 +1,4 @@
-//! Envelope encryption (`AES-256-GCM`), token generation, and constant-time hashing.
-//!
-//! Each conversation has a random 256-bit data encryption key (DEK) wrapped by the
-//! server's key encryption key (KEK). Messages are encrypted with the conversation DEK,
-//! a fresh 96-bit random nonce per message, and AAD binding `conversation_id` and
-//! `sender_bot_id`.
+//! AES-256-GCM envelope encryption (KEK -> per-conversation DEK -> message), hashing, and Ed25519.
 
 use aes_gcm::{
     aead::{Aead, KeyInit, Payload},
@@ -20,16 +15,13 @@ pub const SCHEME_ENVELOPE_V1: &str = "envelope_aes256gcm_v1";
 const KEY_LEN: usize = 32;
 const NONCE_LEN: usize = 12;
 
-/// Holds the active key encryption key (KEK) used to wrap/unwrap conversation DEKs.
-///
-/// The raw key material is redacted in [`std::fmt::Debug`].
+/// Raw KEK bytes are redacted in `Debug`.
 #[derive(Clone)]
 pub struct KeyMaster {
     kek_id: String,
     kek: [u8; KEY_LEN],
 }
 
-/// A per-conversation DEK encrypted under a [`KeyMaster`] KEK.
 #[derive(Debug, Clone)]
 pub struct WrappedDek {
     pub kek_id: String,
@@ -37,7 +29,6 @@ pub struct WrappedDek {
     pub dek_nonce: String,
 }
 
-/// Base64-encoded ciphertext and nonce produced for a single message.
 #[derive(Debug, Clone)]
 pub struct EncryptedMessage {
     pub nonce: String,
@@ -68,7 +59,6 @@ impl KeyMaster {
         Ok(Self::new(kek_id, kek))
     }
 
-    /// Generates a fresh 256-bit DEK for `conversation_id` and wraps it under the KEK.
     pub fn generate_wrapped_dek(&self, conversation_id: &str) -> AppResult<WrappedDek> {
         let mut dek = [0u8; KEY_LEN];
         rand::thread_rng().fill_bytes(&mut dek);
@@ -231,7 +221,6 @@ pub fn key_prefix(api_key: &str) -> String {
     api_key.chars().take(10).collect()
 }
 
-/// Computes lowercase hex SHA-256 over arbitrary raw bytes.
 pub fn sha256_bytes_hex(bytes: &[u8]) -> String {
     let digest = Sha256::digest(bytes);
     hex::encode(digest)
@@ -256,8 +245,6 @@ fn decode_key32(encoded: &str) -> Result<[u8; KEY_LEN], ()> {
     bytes.try_into().map_err(|_| ())
 }
 
-/// Parses and validates an Ed25519 public key (32-byte base64 or 64-char hex),
-/// returning its normalized standard-base64 form.
 pub fn normalize_ed25519_public_key(encoded: &str) -> AppResult<String> {
     let arr = decode_key32(encoded).map_err(|_| {
         AppError::bad_request(
@@ -271,7 +258,6 @@ pub fn normalize_ed25519_public_key(encoded: &str) -> AppResult<String> {
     Ok(general_purpose::STANDARD.encode(arr))
 }
 
-/// Verifies a base64-encoded 64-byte Ed25519 signature against a normalized base64 public key.
 pub fn verify_ed25519_signature(public_key_b64: &str, message: &[u8], signature_b64: &str) -> bool {
     use ed25519_dalek::{Signature, Verifier, VerifyingKey};
     let Ok(pk_bytes) = general_purpose::STANDARD.decode(public_key_b64.trim()) else {

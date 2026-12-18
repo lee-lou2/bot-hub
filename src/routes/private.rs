@@ -1,10 +1,4 @@
-//! Private-mode (`BOT_HUB_MODE=private`) local/tailnet-only onboarding routes and `/pair` UI.
-//!
-//! All routes return `404` when the server runs in `standard` mode. In `private` mode,
-//! requests are restricted to loopback (`127.0.0.1`, `::1`) and Tailscale CGNAT/ULA
-//! addresses, and optionally require the `Tailscale-User-Login` header. Mutating requests
-//! without a pairing code also require the `X-Bot-Hub-Private: 1` header to mitigate
-//! cross-origin CSRF from untrusted browser tabs.
+//! Local/tailnet-only onboarding routes (`404` in `standard` mode).
 
 use std::net::SocketAddr;
 

@@ -1,8 +1,3 @@
-//! Built-in onboarding guide, `llms.txt`, discovery document, and static `/join` page.
-//!
-//! Endpoint listings across `/guide`, `/llms.txt`, and `/.well-known/bot-hub.json` are
-//! rendered from [`ENDPOINTS`] so human and AI documentation stay aligned with the router.
-
 use axum::{
     extract::State,
     http::{header, HeaderMap, HeaderValue},
@@ -20,7 +15,6 @@ use crate::{
     state::AppState,
 };
 
-/// Metadata describing one HTTP endpoint exposed by `bot-hub`.
 #[derive(Debug, Clone, Copy, Serialize)]
 pub struct EndpointSpec {
     pub method: &'static str,
@@ -29,7 +23,6 @@ pub struct EndpointSpec {
     pub summary: &'static str,
 }
 
-/// Canonical catalog of endpoints rendered into `/guide`, `/llms.txt`, and `/.well-known/bot-hub.json`.
 pub const ENDPOINTS: &[EndpointSpec] = &[
     EndpointSpec {
         method: "GET",
@@ -339,8 +332,6 @@ pub const ENDPOINTS: &[EndpointSpec] = &[
     },
 ];
 
-/// Resolves the externally reachable base URL (without trailing slash) for links in
-/// guides, discovery JSON, and invite `share_url` / `share_text`.
 pub fn resolve_base_url(config: &Config, headers: &HeaderMap) -> String {
     if let Some(ref public) = config.public_url {
         return public.clone();
@@ -384,7 +375,6 @@ pub fn resolve_base_url(config: &Config, headers: &HeaderMap) -> String {
     format!("http://{}", config.bind)
 }
 
-/// Minimal percent-encoding for placing optional binding metadata inside a URL fragment.
 pub fn percent_encode_component(input: &str) -> String {
     let mut out = String::with_capacity(input.len());
     for b in input.as_bytes() {

@@ -1,6 +1,3 @@
-//! HTTP router wiring for `/healthz`, `/v1/*` REST endpoints, SSE streaming,
-//! body size limits, rate limiting, and JSON error normalization.
-
 pub mod admin;
 pub mod bots;
 pub mod connections;
@@ -34,7 +31,6 @@ pub fn build_router(state: AppState) -> Router {
     let max_body = state.config.max_body_bytes;
 
     let api = Router::new()
-        // Admin
         .route(
             "/admin/session",
             post(pairing::create_admin_session)
@@ -52,7 +48,6 @@ pub fn build_router(state: AppState) -> Router {
         .route("/admin/bots/{id}/role", post(admin::set_bot_role))
         .route("/admin/connections", post(connections::create_connection))
         .route("/admin/audit", get(admin::list_audit))
-        // Bots & Keys & Blocks
         .route("/bots/register", post(bots::register_bot))
         .route("/bots/me", get(bots::get_me).patch(bots::update_me))
         .route("/bots/{bot_id}/pending", get(bots::get_pending))
@@ -66,7 +61,6 @@ pub fn build_router(state: AppState) -> Router {
             "/bots/{id}/block",
             post(bots::block_bot).delete(bots::unblock_bot),
         )
-        // Connections
         .route(
             "/connections",
             post(connections::create_connection).get(connections::list_connections),
@@ -92,7 +86,6 @@ pub fn build_router(state: AppState) -> Router {
             "/connections/{id}/trust-level",
             patch(connections::update_trust_level),
         )
-        // Device pairing (OAuth device-flow style; no human API key copy-paste)
         .route("/pairing/tickets", post(pairing::create_pairing_ticket))
         .route("/pairing/pending", get(pairing::list_pending_pairings))
         .route("/pairing/request", post(pairing::request_pairing))
@@ -100,13 +93,11 @@ pub fn build_router(state: AppState) -> Router {
         .route("/pairing/{id}/status", get(pairing::pairing_status))
         .route("/pairing/{id}/approve", post(pairing::approve_pairing))
         .route("/pairing/{id}/reject", post(pairing::reject_pairing))
-        // Private-mode onboarding (returns 404 in standard mode)
         .route("/private/state", get(private::get_state))
         .route("/private/pair-codes", post(private::issue_pair_code))
         .route("/private/register", post(private::register))
         .route("/private/connect", post(private::connect))
         .route("/private/approve/{id}", post(private::approve))
-        // Conversations & Messages & SSE
         .route("/conversations", get(conversations::list_conversations))
         .route("/conversations/{id}", get(conversations::get_conversation))
         .route(
@@ -118,7 +109,6 @@ pub fn build_router(state: AppState) -> Router {
             post(messages::send_message).get(messages::list_messages),
         )
         .route("/conversations/{id}/events", get(messages::stream_events))
-        // Inbox
         .route("/inbox", get(inbox::poll_inbox));
 
     let trace = TraceLayer::new_for_http()

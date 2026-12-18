@@ -1,6 +1,3 @@
-//! Persistence abstraction ([`Store`]) isolating SQLite from HTTP handlers so
-//! alternative backends (such as PostgreSQL) can be plugged in later.
-
 pub mod sqlite;
 
 use async_trait::async_trait;

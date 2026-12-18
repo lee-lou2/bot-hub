@@ -1,5 +1,3 @@
-//! SQLite persistence backend (WAL mode, `spawn_blocking`, `IMMEDIATE` transactions).
-
 mod audit;
 mod bots;
 mod connections;

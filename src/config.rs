@@ -1,5 +1,3 @@
-//! Environment-driven configuration, secret validation, and local dev-init file helpers.
-
 use std::{
     fs::{self, OpenOptions},
     io::Write,
@@ -15,21 +13,15 @@ use crate::{
     error::{AppError, AppResult},
 };
 
-/// Minimum accepted character length for `BOT_HUB_ADMIN_TOKEN`.
 pub const MIN_ADMIN_TOKEN_LEN: usize = 32;
 
-/// Operating mode of the server.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum HubMode {
-    /// Default mode: invite-only registration and explicit connection approvals.
     Standard,
-    /// Local/tailnet-only mode: enables `/pair` UI, 6-digit pairing codes, and one-click connect.
     Private,
 }
 
-/// Runtime configuration for a `bot-hub` server instance.
-///
-/// Secrets (`admin_token`, `key_master`) are redacted in [`std::fmt::Debug`].
+/// Secrets (`admin_token`, `key_master`) are redacted in `Debug`.
 #[derive(Clone)]
 pub struct Config {
     pub mode: HubMode,

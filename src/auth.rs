@@ -21,18 +21,15 @@ use crate::{
 pub const ADMIN_SESSION_COOKIE: &str = "bot_hub_admin_session";
 const ED25519_MAX_SKEW_SECS: i64 = 300;
 
-/// Authenticated administrator principal validated against `BOT_HUB_ADMIN_TOKEN`.
 #[derive(Debug, Clone)]
 pub struct AdminAuth;
 
-/// Authenticated administrator via Bearer token OR short-lived browser session cookie
-/// (mutating cookie requests must also include `X-Bot-Hub-Action: 1` for CSRF protection).
+/// Mutating cookie requests require `X-Bot-Hub-Action: 1` for CSRF protection.
 #[derive(Debug, Clone)]
 pub struct AdminOrSessionAuth {
     pub actor: String,
 }
 
-/// Authenticated admin (Bearer or session cookie) OR an active bot with `role == "approver"`.
 #[derive(Debug, Clone)]
 pub struct ApproverOrAdminAuth {
     pub actor: String,
@@ -40,11 +37,9 @@ pub struct ApproverOrAdminAuth {
     pub is_admin: bool,
 }
 
-/// Verified Ed25519 bot identity attached by [`ed25519_auth_middleware`].
 #[derive(Debug, Clone)]
 pub struct VerifiedBotSignature(pub BotRecord);
 
-/// Authenticated bot principal extracted from an active, unexpired API key.
 #[derive(Debug, Clone)]
 pub struct BotAuth {
     pub bot: BotRecord,
@@ -52,7 +47,6 @@ pub struct BotAuth {
     pub scopes: Vec<String>,
 }
 
-/// Either an administrator or a bot principal for endpoints shared by both.
 #[derive(Debug, Clone)]
 pub enum CallerAuth {
     Admin,
@@ -303,10 +297,8 @@ impl FromRequestParts<AppState> for CallerAuth {
     }
 }
 
-/// Resolves the caller's IP address, respecting `X-Forwarded-For` only when `trust_proxy` is enabled.
-///
-/// Uses the rightmost valid IP in `X-Forwarded-For` (the hop appended by the trusted proxy)
-/// so a client cannot spoof its IP by prepending a fake leftmost entry.
+/// Uses the rightmost valid `X-Forwarded-For` entry when `trust_proxy` is enabled
+/// so clients cannot spoof their IP by prepending a fake leftmost address.
 pub fn resolve_client_ip(
     trust_proxy: bool,
     headers: &HeaderMap,
@@ -329,8 +321,7 @@ pub fn resolve_client_ip(
         .unwrap_or_else(|| "127.0.0.1".to_string())
 }
 
-/// Returns true if `ip_str` parses as a loopback address or Tailscale CGNAT (`100.64.0.0/10`)
-/// or Tailscale IPv6 ULA (`fd7a:115c:a1e0::/48`).
+/// Matches loopback, Tailscale CGNAT (`100.64.0.0/10`), and Tailscale ULA (`fd7a:115c:a1e0::/48`).
 pub fn is_local_or_tailnet_ip(ip_str: &str) -> bool {
     let Ok(ip) = ip_str.parse::<IpAddr>() else {
         return false;
@@ -401,11 +392,7 @@ pub(crate) fn has_header_eq(headers: &HeaderMap, name: &'static str, expected: &
         .unwrap_or(false)
 }
 
-/// Verifies optional Ed25519 request signatures when `Authorization` is absent and
-/// `X-Bot-Id` + `X-Bot-Signature` are provided.
-///
-/// Canonical string signed with Ed25519:
-/// `"{METHOD}\n{PATH_AND_QUERY}\n{TIMESTAMP}\n{NONCE}\n{SHA256_BODY_HEX}"`
+/// Canonical Ed25519 string: `"{METHOD}\n{PATH_AND_QUERY}\n{TIMESTAMP}\n{NONCE}\n{SHA256_BODY_HEX}"`.
 pub async fn ed25519_auth_middleware(
     axum::extract::State(state): axum::extract::State<AppState>,
     req: Request,

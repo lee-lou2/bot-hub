@@ -1,8 +1,4 @@
-//! Self-hosted, approval-gated, envelope-encrypted communication hub for AI agents and bots.
-//!
-//! [`build_app`] opens the configured [`store::sqlite::SqliteStore`] (running embedded
-//! migrations automatically), initializes [`state::AppState`], and returns the Axum
-//! [`Router`] ready to serve with `into_make_service_with_connect_info`.
+//! Self-hosted, approval-gated, envelope-encrypted hub for AI agents and bots.
 
 pub mod auth;
 pub mod config;

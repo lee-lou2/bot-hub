@@ -1,15 +1,4 @@
-//! OAuth device-flow style pairing so humans never copy-paste bot API keys.
-//!
-//! Flow:
-//! 1. Bot calls `POST /v1/pairing/request` `{bot_type, name, description?, public_key?}` and
-//!    receives `pairing_id`, 6-digit `user_code`, `pairing_secret`, and `/pair/<code>` URL.
-//! 2. Bot hands the approval URL to its owner and polls `GET /v1/pairing/{id}/status`.
-//! 3. Owner opens `/pair/<code>`, signs in with the admin token (short-lived `HttpOnly;
-//!    SameSite=Strict` cookie) or calls the API with `Authorization: Bearer <admin_token>`,
-//!    inspects bot metadata, picks `trust_level`, and approves or rejects.
-//! 4. On the next poll after approval, the bot receives `bot_id` and `api_key` **once**
-//!    (generated atomically at claim time; omitted when the bot registered an Ed25519 key).
-//!    Subsequent polls return `410 Gone`.
+//! Device pairing, 5-minute approver tickets, admin session cookies, and `/pair` UI.
 
 use std::net::SocketAddr;
 
@@ -765,8 +754,6 @@ pub async fn reject_pairing(
     Ok(Json(json!({ "pairing": pairing_public_view(&pairing) })))
 }
 
-/// Dispatches `GET /pair` to the private-mode page in `private` mode, or to the
-/// device-pairing approval UI in `standard` mode.
 pub async fn pair_dispatch(
     State(state): State<AppState>,
     headers: HeaderMap,

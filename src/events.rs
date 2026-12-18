@@ -1,5 +1,3 @@
-//! In-memory per-conversation broadcast bus backing Server-Sent Events (SSE).
-
 use std::{collections::HashMap, sync::Mutex};
 
 use serde::Serialize;

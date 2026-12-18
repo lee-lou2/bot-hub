@@ -1,6 +1,3 @@
-//! Uniform JSON API error type (`{ "error": { "code", "message" } }`) and
-//! [`AppJson`] extractor wrapper.
-
 use axum::{
     extract::rejection::{JsonRejection, PathRejection, QueryRejection},
     http::{header, StatusCode},
@@ -182,7 +179,6 @@ impl From<PathRejection> for AppError {
     }
 }
 
-/// Wrapper around `axum::Json` that always converts rejections to `AppError`.
 pub struct AppJson<T>(pub T);
 
 impl<S, T> axum::extract::FromRequest<S> for AppJson<T>

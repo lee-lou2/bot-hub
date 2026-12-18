@@ -1,5 +1,3 @@
-//! Shared application state passed to Axum route handlers and middleware.
-
 use std::{
     collections::HashMap,
     sync::{Arc, Mutex},
@@ -18,7 +16,6 @@ use crate::{
     store::Store,
 };
 
-/// Short-lived 6-digit pairing code stored in memory for `BOT_HUB_MODE=private`.
 #[derive(Debug, Clone)]
 pub struct PairingCode {
     pub code: String,
@@ -100,7 +97,6 @@ struct PairingInner {
     lockout: LockoutWindow,
 }
 
-/// In-memory store for 6-digit pairing codes with atomic per-IP and global failure lockout.
 #[derive(Default)]
 pub struct PairingStore {
     inner: Mutex<PairingInner>,
@@ -169,7 +165,6 @@ impl PairingStore {
     }
 }
 
-/// In-memory session store for short-lived browser admin login cookies on `/pair`.
 #[derive(Default)]
 pub struct AdminSessionStore {
     sessions: Mutex<HashMap<String, Instant>>,
@@ -207,7 +202,6 @@ impl AdminSessionStore {
     }
 }
 
-/// In-memory replay-protection cache for Ed25519 request nonces.
 #[derive(Default)]
 pub struct NonceCache {
     seen: Mutex<HashMap<String, Instant>>,
@@ -233,7 +227,6 @@ impl NonceCache {
     }
 }
 
-/// Atomic per-IP + global failure lockout tracker for device pairing and admin login.
 #[derive(Default)]
 pub struct LockoutTracker {
     inner: Mutex<LockoutWindow>,
@@ -302,9 +295,7 @@ impl AppState {
         &self.config.key_master
     }
 
-    /// Best-effort audit write so a failure in audit logging never turns a
-    /// committed primary operation (e.g. bot registration returning an API key)
-    /// into a 500 error.
+    /// Best-effort so an audit failure never turns a committed operation into a 500.
     pub async fn record_audit(&self, entry: NewAuditLog) {
         let action = entry.action.clone();
         if let Err(err) = self.store.write_audit(entry).await {

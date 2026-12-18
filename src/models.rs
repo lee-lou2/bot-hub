@@ -1,5 +1,3 @@
-//! Domain records, API response views, scope constants, and input validators.
-
 use serde::{Deserialize, Serialize};
 
 use crate::error::{AppError, AppResult};
@@ -15,7 +13,6 @@ pub const TRUST_OPEN: &str = "open";
 pub const ROLE_MEMBER: &str = "member";
 pub const ROLE_APPROVER: &str = "approver";
 
-/// Validates a bot role (`member` or `approver`).
 pub fn validate_bot_role(raw: &str) -> AppResult<String> {
     let s = raw.trim().to_ascii_lowercase();
     match s.as_str() {
@@ -27,7 +24,6 @@ pub fn validate_bot_role(raw: &str) -> AppResult<String> {
     }
 }
 
-/// Validates a connection/bot trust level (`strict`, `trusted`, or `open`).
 pub fn validate_trust_level(raw: &str) -> AppResult<String> {
     let s = raw.trim().to_ascii_lowercase();
     match s.as_str() {
@@ -39,7 +35,6 @@ pub fn validate_trust_level(raw: &str) -> AppResult<String> {
     }
 }
 
-/// Numeric rank where a smaller value means stricter approval requirements.
 pub fn trust_rank(level: &str) -> u8 {
     match level {
         TRUST_STRICT => 0,
@@ -49,7 +44,6 @@ pub fn trust_rank(level: &str) -> u8 {
     }
 }
 
-/// Returns the stricter (lower-trust) of two trust levels.
 pub fn stricter_trust<'a>(a: &'a str, b: &'a str) -> &'a str {
     if trust_rank(a) <= trust_rank(b) {
         a

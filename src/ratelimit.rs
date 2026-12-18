@@ -1,5 +1,3 @@
-//! Simple in-memory token-bucket rate limiter keyed by IP and/or API key hash prefix.
-
 use std::{
     collections::HashMap,
     sync::Mutex,
