@@ -1,12 +1,34 @@
-use rusqlite::{params, OptionalExtension, TransactionBehavior};
+use std::collections::HashSet;
+
+use rusqlite::{params, Connection, OptionalExtension, TransactionBehavior};
 
 use crate::{
     error::{AppError, AppResult},
-    models::{now_rfc3339, ConversationRecord, ConversationView, InboxEventRecord, StoredMessage},
+    models::{
+        is_expired, now_rfc3339, ConversationRecord, ConversationView, InboxEventRecord,
+        StoredAttachment, StoredMessage, ATT_STATUS_ATTACHED, ATT_STATUS_UPLOADED,
+    },
     store::{InsertMessageInput, InsertMessageOutcome},
 };
 
 use super::{row::*, SqliteStore};
+
+fn fetch_message_attachments_tx(
+    conn: &Connection,
+    message_id: &str,
+) -> AppResult<Vec<StoredAttachment>> {
+    let mut stmt = conn
+        .prepare(&format!(
+            "{SELECT_ATTACHMENT} WHERE message_id = ?1 ORDER BY seq ASC"
+        ))
+        .map_err(db_err)?;
+    let rows = stmt
+        .query_map(params![message_id], row_attachment)
+        .map_err(db_err)?
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(db_err)?;
+    Ok(rows)
+}
 
 impl SqliteStore {
     pub(super) async fn list_conversations(
@@ -202,11 +224,24 @@ impl SqliteStore {
                     .optional()
                     .map_err(db_err)?
                 {
+                    let attachments = fetch_message_attachments_tx(&tx, &existing.id)?;
                     tx.commit().map_err(db_err)?;
                     return Ok(InsertMessageOutcome {
                         message: existing,
+                        attachments,
                         created: false,
                     });
+                }
+            }
+            if !input.attachment_ids.is_empty() {
+                let mut seen = HashSet::with_capacity(input.attachment_ids.len());
+                for att_id in &input.attachment_ids {
+                    if !seen.insert(att_id.as_str()) {
+                        return Err(AppError::bad_request(
+                            "duplicate_attachment",
+                            "attachment_ids must not contain duplicates",
+                        ));
+                    }
                 }
             }
             if let Some(ref reply_to) = input.reply_to {
@@ -243,6 +278,74 @@ impl SqliteStore {
                 ],
             )
             .map_err(db_err)?;
+            let attachments = if input.attachment_ids.is_empty() {
+                Vec::new()
+            } else {
+                for att_id in &input.attachment_ids {
+                    let row = tx
+                        .query_row(
+                            "SELECT conversation_id, uploader_bot_id, status, message_id, expires_at
+                             FROM attachments WHERE id = ?1",
+                            params![att_id],
+                            |r| {
+                                Ok((
+                                    r.get::<_, String>(0)?,
+                                    r.get::<_, String>(1)?,
+                                    r.get::<_, String>(2)?,
+                                    r.get::<_, Option<String>>(3)?,
+                                    r.get::<_, Option<String>>(4)?,
+                                ))
+                            },
+                        )
+                        .optional()
+                        .map_err(db_err)?;
+                    let Some((conv_id, uploader_bot_id, status, message_id, expires_at)) = row
+                    else {
+                        return Err(AppError::bad_request(
+                            "invalid_attachment",
+                            "attachment not found in this conversation",
+                        ));
+                    };
+                    if conv_id != input.conversation_id || uploader_bot_id != input.sender_bot_id {
+                        return Err(AppError::bad_request(
+                            "invalid_attachment",
+                            "attachment not found in this conversation",
+                        ));
+                    }
+                    if status != ATT_STATUS_UPLOADED
+                        || message_id.is_some()
+                        || expires_at.as_deref().map(is_expired).unwrap_or(false)
+                    {
+                        return Err(AppError::conflict(
+                            "attachment_unavailable",
+                            "attachment is expired or no longer available",
+                        ));
+                    }
+                    let changed = tx
+                        .execute(
+                            "UPDATE attachments
+                             SET message_id = ?1, status = ?2, expires_at = NULL
+                             WHERE id = ?3 AND conversation_id = ?4 AND uploader_bot_id = ?5
+                               AND status = ?6 AND message_id IS NULL",
+                            params![
+                                input.id,
+                                ATT_STATUS_ATTACHED,
+                                att_id,
+                                input.conversation_id,
+                                input.sender_bot_id,
+                                ATT_STATUS_UPLOADED
+                            ],
+                        )
+                        .map_err(db_err)?;
+                    if changed != 1 {
+                        return Err(AppError::conflict(
+                            "attachment_unavailable",
+                            "attachment is expired or no longer available",
+                        ));
+                    }
+                }
+                fetch_message_attachments_tx(&tx, &input.id)?
+            };
             tx.execute(
                 "UPDATE conversations SET updated_at = ?1 WHERE id = ?2",
                 params![now, input.conversation_id],
@@ -258,6 +361,7 @@ impl SqliteStore {
             tx.commit().map_err(db_err)?;
             Ok(InsertMessageOutcome {
                 message: msg,
+                attachments,
                 created: true,
             })
         })

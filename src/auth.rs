@@ -41,6 +41,9 @@ pub struct ApproverOrAdminAuth {
 pub struct VerifiedBotSignature(pub BotRecord);
 
 #[derive(Debug, Clone)]
+pub struct ExpectedContentSha256(pub String);
+
+#[derive(Debug, Clone)]
 pub struct BotAuth {
     pub bot: BotRecord,
     pub key_id: String,
@@ -392,7 +395,39 @@ pub(crate) fn has_header_eq(headers: &HeaderMap, name: &'static str, expected: &
         .unwrap_or(false)
 }
 
+pub(crate) fn is_streaming_media_upload(method: &Method, path: &str) -> bool {
+    let Some(rest) = path.strip_prefix('/') else {
+        return false;
+    };
+    let segments: Vec<&str> = rest.split('/').collect();
+    match (method, segments.as_slice()) {
+        (&Method::POST, ["v1", "conversations", conv_id, "attachments"]) => !conv_id.is_empty(),
+        (
+            &Method::PUT,
+            ["v1", "conversations", conv_id, "attachments", "uploads", upload_id, "parts", part],
+        ) => !conv_id.is_empty() && !upload_id.is_empty() && !part.is_empty(),
+        _ => false,
+    }
+}
+
+fn parse_content_sha256(headers: &HeaderMap) -> AppResult<String> {
+    let raw = read_header(headers, "x-bot-content-sha256").ok_or_else(|| {
+        AppError::unauthorized(
+            "missing_signature_header",
+            "streaming media uploads signed with Ed25519 require X-Bot-Content-Sha256",
+        )
+    })?;
+    if raw.len() != 64 || !raw.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return Err(AppError::unauthorized(
+            "invalid_content_sha256",
+            "X-Bot-Content-Sha256 must be 64 hexadecimal characters",
+        ));
+    }
+    Ok(raw.to_ascii_lowercase())
+}
+
 /// Canonical Ed25519 string: `"{METHOD}\n{PATH_AND_QUERY}\n{TIMESTAMP}\n{NONCE}\n{SHA256_BODY_HEX}"`.
+/// Streaming media upload routes bypass body buffering and sign `X-Bot-Content-Sha256` instead.
 pub async fn ed25519_auth_middleware(
     axum::extract::State(state): axum::extract::State<AppState>,
     req: Request,
@@ -438,9 +473,19 @@ pub async fn ed25519_auth_middleware(
         ));
     }
 
-    let bytes = to_bytes(body, state.config.max_body_bytes)
-        .await
-        .map_err(|_| AppError::payload_too_large("request body exceeds maximum allowed size"))?;
+    let (body_hash, expected_sha256, rebuilt_body) =
+        if is_streaming_media_upload(&parts.method, parts.uri.path()) {
+            let content_sha256 = parse_content_sha256(&parts.headers)?;
+            (content_sha256.clone(), Some(content_sha256), body)
+        } else {
+            let bytes = to_bytes(body, state.config.max_body_bytes)
+                .await
+                .map_err(|_| {
+                    AppError::payload_too_large("request body exceeds maximum allowed size")
+                })?;
+            let hash = sha256_bytes_hex(&bytes);
+            (hash, None, Body::from(bytes))
+        };
 
     let bot = state
         .store
@@ -459,7 +504,6 @@ pub async fn ed25519_auth_middleware(
         .path_and_query()
         .map(|pq| pq.as_str())
         .unwrap_or_else(|| parts.uri.path());
-    let body_hash = sha256_bytes_hex(&bytes);
     let canonical = format!(
         "{}\n{}\n{}\n{}\n{}",
         parts.method.as_str(),
@@ -489,6 +533,134 @@ pub async fn ed25519_auth_middleware(
     }
 
     parts.extensions.insert(VerifiedBotSignature(bot));
-    let rebuilt = Request::from_parts(parts, Body::from(bytes));
+    if let Some(sha) = expected_sha256 {
+        parts.extensions.insert(ExpectedContentSha256(sha));
+    }
+    let rebuilt = Request::from_parts(parts, rebuilt_body);
     Ok(next.run(rebuilt).await)
+}
+
+#[cfg(test)]
+mod tests {
+    use axum::http::HeaderValue;
+
+    use super::*;
+
+    #[test]
+    fn streaming_media_upload_matches_exact_routes() {
+        assert!(is_streaming_media_upload(
+            &Method::POST,
+            "/v1/conversations/c1/attachments"
+        ));
+        assert!(is_streaming_media_upload(
+            &Method::PUT,
+            "/v1/conversations/c1/attachments/uploads/u1/parts/1"
+        ));
+    }
+
+    #[test]
+    fn streaming_media_upload_rejects_other_paths_and_methods() {
+        let rejected = [
+            (Method::POST, "/v1/conversations/c1/messages"),
+            (Method::GET, "/v1/conversations/c1/attachments"),
+            (Method::PUT, "/v1/conversations/c1/attachments"),
+            (Method::DELETE, "/v1/conversations/c1/attachments/att_1"),
+            (
+                Method::GET,
+                "/v1/conversations/c1/attachments/att_1/content",
+            ),
+            (Method::POST, "/v1/conversations/c1/attachments/uploads"),
+            (
+                Method::POST,
+                "/v1/conversations/c1/attachments/uploads/u1/parts/1",
+            ),
+            (
+                Method::POST,
+                "/v1/conversations/c1/attachments/uploads/u1/complete",
+            ),
+            (
+                Method::DELETE,
+                "/v1/conversations/c1/attachments/uploads/u1",
+            ),
+            (Method::POST, "/v1/conversations//attachments"),
+            (Method::POST, "/v1/conversations/c1/attachments/"),
+            (Method::POST, "/v1/conversations/c1/attachments/extra"),
+            (Method::POST, "//v1/conversations/c1/attachments"),
+            (Method::POST, "v1/conversations/c1/attachments"),
+            (
+                Method::PUT,
+                "/v1/conversations//attachments/uploads/u1/parts/1",
+            ),
+            (
+                Method::PUT,
+                "/v1/conversations/c1/attachments/uploads//parts/1",
+            ),
+            (
+                Method::PUT,
+                "/v1/conversations/c1/attachments/uploads/u1/parts/",
+            ),
+            (
+                Method::PUT,
+                "/v1/conversations/c1/attachments/uploads/u1/parts/1/",
+            ),
+            (
+                Method::PUT,
+                "/v1/conversations/c1/attachments/uploads/u1/parts/1/extra",
+            ),
+        ];
+        for (method, path) in rejected {
+            assert!(
+                !is_streaming_media_upload(&method, path),
+                "expected rejection for {method} {path}"
+            );
+        }
+    }
+
+    #[test]
+    fn parse_content_sha256_validates_and_lowercases() {
+        let empty = HeaderMap::new();
+        assert!(matches!(
+            parse_content_sha256(&empty),
+            Err(AppError::Api {
+                code: "missing_signature_header",
+                ..
+            })
+        ));
+
+        let mut bad = HeaderMap::new();
+        bad.insert("x-bot-content-sha256", HeaderValue::from_static("abcd"));
+        assert!(matches!(
+            parse_content_sha256(&bad),
+            Err(AppError::Api {
+                code: "invalid_content_sha256",
+                ..
+            })
+        ));
+
+        let mut non_hex = HeaderMap::new();
+        non_hex.insert(
+            "x-bot-content-sha256",
+            HeaderValue::from_static(
+                "zzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzz",
+            ),
+        );
+        assert!(matches!(
+            parse_content_sha256(&non_hex),
+            Err(AppError::Api {
+                code: "invalid_content_sha256",
+                ..
+            })
+        ));
+
+        let upper = "A0B1C2D3".repeat(8);
+        let mut ok = HeaderMap::new();
+        ok.insert(
+            "x-bot-content-sha256",
+            HeaderValue::from_str(&upper).unwrap(),
+        );
+        assert_eq!(
+            parse_content_sha256(&ok).unwrap(),
+            upper.to_ascii_lowercase()
+        );
+    }
 }

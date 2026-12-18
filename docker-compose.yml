@@ -12,6 +12,17 @@ services:
       BOT_HUB_BIND: "0.0.0.0:8787"
       BOT_HUB_PUBLIC_URL: "${BOT_HUB_PUBLIC_URL:-}"
       BOT_HUB_DB_PATH: "/data/bot-hub.db"
+      BOT_HUB_MEDIA_DIR: "/data/media"
+      # Optional encrypted media attachment limits (shown with defaults):
+      # BOT_HUB_MAX_ATTACHMENT_BYTES: "104857600"
+      # BOT_HUB_MAX_ATTACHMENTS_PER_MESSAGE: "10"
+      # BOT_HUB_MAX_UPLOAD_PART_BYTES: "8388608"
+      # BOT_HUB_MEDIA_MAX_TOTAL_BYTES: "2147483648"
+      # BOT_HUB_MEDIA_MAX_CONV_BYTES: "536870912"
+      # BOT_HUB_MEDIA_ORPHAN_TTL_SECS: "86400"
+      # BOT_HUB_MEDIA_UPLOAD_SESSION_TTL_SECS: "3600"
+      # BOT_HUB_MEDIA_RETENTION_TTL_SECS: "0"
+      # BOT_HUB_MAX_CONCURRENT_TRANSFERS: "8"
       # Set BOT_HUB_TRUST_PROXY=1 only when placed behind a trusted reverse proxy
       # (e.g. Tailscale Serve, Cloudflare Tunnel, Traefik) that appends/sets X-Forwarded-For.
       BOT_HUB_TRUST_PROXY: "${BOT_HUB_TRUST_PROXY:-0}"

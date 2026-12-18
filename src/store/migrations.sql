@@ -179,3 +179,58 @@ CREATE TABLE IF NOT EXISTS audit_logs (
     detail TEXT,
     created_at TEXT NOT NULL
 );
+
+CREATE TABLE IF NOT EXISTS attachments (
+    seq INTEGER PRIMARY KEY AUTOINCREMENT,
+    id TEXT NOT NULL UNIQUE,
+    conversation_id TEXT NOT NULL REFERENCES conversations(id),
+    uploader_bot_id TEXT NOT NULL REFERENCES bots(id),
+    message_id TEXT REFERENCES messages(id),
+    kind TEXT NOT NULL,
+    detected_content_type TEXT,
+    size_bytes INTEGER NOT NULL,
+    encrypted_size_bytes INTEGER NOT NULL,
+    chunk_size INTEGER NOT NULL,
+    chunk_count INTEGER NOT NULL,
+    sha256 TEXT NOT NULL,
+    encryption_scheme TEXT NOT NULL,
+    key_id TEXT,
+    wrapped_fek TEXT NOT NULL,
+    fek_nonce TEXT NOT NULL,
+    nonce_prefix TEXT NOT NULL,
+    meta_nonce TEXT NOT NULL,
+    meta_ciphertext TEXT NOT NULL,
+    aad_version INTEGER NOT NULL DEFAULT 1,
+    status TEXT NOT NULL,
+    expires_at TEXT,
+    created_at TEXT NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_attachments_conv_seq ON attachments(conversation_id, seq);
+CREATE INDEX IF NOT EXISTS idx_attachments_message ON attachments(message_id) WHERE message_id IS NOT NULL;
+CREATE INDEX IF NOT EXISTS idx_attachments_status_expires ON attachments(status, expires_at);
+CREATE INDEX IF NOT EXISTS idx_attachments_status_created ON attachments(status, created_at);
+
+CREATE TABLE IF NOT EXISTS upload_sessions (
+    id TEXT PRIMARY KEY,
+    attachment_id TEXT NOT NULL UNIQUE,
+    conversation_id TEXT NOT NULL REFERENCES conversations(id),
+    uploader_bot_id TEXT NOT NULL REFERENCES bots(id),
+    total_size INTEGER NOT NULL,
+    part_size INTEGER NOT NULL,
+    total_parts INTEGER NOT NULL,
+    received_parts TEXT NOT NULL DEFAULT '[]',
+    expected_sha256 TEXT,
+    wrapped_fek TEXT NOT NULL,
+    fek_nonce TEXT NOT NULL,
+    nonce_prefix TEXT NOT NULL,
+    meta_nonce TEXT NOT NULL,
+    meta_ciphertext TEXT NOT NULL,
+    status TEXT NOT NULL,
+    expires_at TEXT NOT NULL,
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_upload_sessions_conv ON upload_sessions(conversation_id);
+CREATE INDEX IF NOT EXISTS idx_upload_sessions_status_expires ON upload_sessions(status, expires_at);

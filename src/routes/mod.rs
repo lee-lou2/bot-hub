@@ -1,4 +1,5 @@
 pub mod admin;
+pub mod attachments;
 pub mod bots;
 pub mod connections;
 pub mod conversations;
@@ -11,10 +12,11 @@ pub mod private;
 
 use axum::{
     extract::DefaultBodyLimit,
+    handler::Handler,
     http::{header, StatusCode},
     middleware,
     response::IntoResponse,
-    routing::{delete, get, patch, post},
+    routing::{delete, get, patch, post, put},
     Json, Router,
 };
 use serde_json::json;
@@ -113,6 +115,35 @@ pub fn build_router(state: AppState) -> Router {
             post(messages::send_message).get(messages::list_messages),
         )
         .route("/conversations/{id}/events", get(messages::stream_events))
+        .route(
+            "/conversations/{id}/attachments",
+            get(attachments::list_attachments)
+                .post(attachments::upload_attachment.layer(DefaultBodyLimit::disable())),
+        )
+        .route(
+            "/conversations/{id}/attachments/uploads",
+            post(attachments::init_upload_session),
+        )
+        .route(
+            "/conversations/{id}/attachments/uploads/{upload_id}",
+            delete(attachments::abort_upload_session),
+        )
+        .route(
+            "/conversations/{id}/attachments/uploads/{upload_id}/parts/{part_number}",
+            put(attachments::upload_part.layer(DefaultBodyLimit::disable())),
+        )
+        .route(
+            "/conversations/{id}/attachments/uploads/{upload_id}/complete",
+            post(attachments::complete_upload_session),
+        )
+        .route(
+            "/conversations/{id}/attachments/{attachment_id}",
+            get(attachments::get_attachment).delete(attachments::delete_attachment),
+        )
+        .route(
+            "/conversations/{id}/attachments/{attachment_id}/content",
+            get(attachments::download_attachment).head(attachments::head_attachment),
+        )
         .route("/inbox", get(inbox::poll_inbox));
 
     let trace = TraceLayer::new_for_http()

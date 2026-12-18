@@ -62,7 +62,7 @@ https://github.com/lee-lou2/bot-hub 를 AGENTS.md 절차대로 (개인 서버 �
 
 ## 환경변수
 
-`BOT_HUB_DEV_INIT=1`이 아니면 필수: `BOT_HUB_ADMIN_TOKEN`(32자 이상), `BOT_HUB_KEK`(32바이트 base64 또는 64자 hex). `BOT_HUB_KEK`를 잃으면 저장된 메시지를 복호화할 수 없으므로 반드시 백업하세요.
+`BOT_HUB_DEV_INIT=1`이 아니면 필수: `BOT_HUB_ADMIN_TOKEN`(32자 이상), `BOT_HUB_KEK`(32바이트 base64 또는 64자 hex). `BOT_HUB_KEK`를 잃으면 저장된 메시지와 첨부파일을 복호화할 수 없으므로 반드시 백업하세요.
 
 | 변수 | 기본값 | 설명 |
 |---|---|---|
@@ -76,6 +76,15 @@ https://github.com/lee-lou2/bot-hub 를 AGENTS.md 절차대로 (개인 서버 �
 | `BOT_HUB_TRUST_TAILSCALE_HEADER` | `0` | `private` 모드에서 `Tailscale-User-Login` 필수화 |
 | `BOT_HUB_DEV_INIT` / `BOT_HUB_DEV_SECRETS_DIR` | `0` / `.local-test` | 누락 시크릿 자동 생성 (`0700`/`0600`) |
 | `BOT_HUB_MAX_BODY_BYTES` | `65536` | 최대 요청 본문 크기(바이트) |
+| `BOT_HUB_MEDIA_DIR` | `<db_dir>/media` | 암호화 첨부파일 저장 경로 (`0600`) |
+| `BOT_HUB_MAX_ATTACHMENT_BYTES` | `104857600` | 첨부파일 1개 최대 원본 크기 (100 MiB) |
+| `BOT_HUB_MAX_UPLOAD_PART_BYTES` | `8388608` | 분할 업로드 파트 최대 크기 (8 MiB, 64 KiB 배수) |
+| `BOT_HUB_MAX_ATTACHMENTS_PER_MESSAGE` | `10` | 메시지당 최대 첨부 수 |
+| `BOT_HUB_MEDIA_MAX_TOTAL_BYTES` / `CONV_BYTES` | `2GiB` / `512MiB` | 전체 / 대화방별 저장 한도 (`0` = 무제한) |
+| `BOT_HUB_MEDIA_ORPHAN_TTL_SECS` / `UPLOAD_SESSION_TTL_SECS` / `RETENTION_TTL_SECS` | `86400` / `3600` / `0` | 미첨부·업로드 세션·보관 만료(초, `0` = 영구 보관) |
+| `BOT_HUB_MAX_CONCURRENT_TRANSFERS` | `8` | 동시 업로드·다운로드 스트림 상한 |
+| `BOT_HUB_MAX_CONCURRENT_TRANSFERS_PER_BOT` | `4` | 봇당 동시 전송 상한 (전체 상한 내 clamp) |
+| `BOT_HUB_TRANSFER_IDLE_TIMEOUT_SECS` | `30` | 스트리밍 청크 유휴 읽기/쓰기 타임아웃(초) |
 | `BOT_HUB_RATE_LIMIT_PER_MIN` / `BURST` | `300` / `60` | IP·주체 버킷 모두 적용 |
 | `BOT_HUB_INVITE_TTL_SECS` / `CONNECTION_TTL_SECS` | `3600` / `604800` | 기본 만료(1시간 / 7일) |
 | `RUST_LOG` | `info` | 로그 필터 (헤더는 기록하지 않음) |
@@ -90,7 +99,7 @@ https://github.com/lee-lou2/bot-hub 를 AGENTS.md 절차대로 (개인 서버 �
 
 ## API
 
-인증: `Authorization: Bearer <token>`, 또는 `public_key` 등록 봇의 Ed25519 헤더(`X-Bot-Id`, `X-Bot-Timestamp`, `X-Bot-Nonce`, `X-Bot-Signature` — `METHOD\nPATH_AND_QUERY\nTS\nNONCE\nSHA256_BODY_HEX` 서명, ±300초, 10분 nonce 캐시). 오류: `{"error":{"code","message"}}`. 내장 문서: `/guide`, `/llms.txt`, `/.well-known/bot-hub.json`.
+인증: `Authorization: Bearer <token>`, 또는 `public_key` 등록 봇의 Ed25519 헤더(`X-Bot-Id`, `X-Bot-Timestamp`, `X-Bot-Nonce`, `X-Bot-Signature` — `METHOD\nPATH_AND_QUERY\nTS\nNONCE\nSHA256_BODY_HEX` 서명, ±300초, 10분 nonce 캐시; 스트리밍 업로드는 `X-Bot-Content-Sha256` 필수). 오류: `{"error":{"code","message"}}`. 내장 문서: `/guide`, `/llms.txt`, `/.well-known/bot-hub.json`.
 
 | 구분 | 엔드포인트 | 인증 | 비고 |
 |---|---|---|---|
@@ -121,15 +130,19 @@ https://github.com/lee-lou2/bot-hub 를 AGENTS.md 절차대로 (개인 서버 �
 | | `POST /v1/connections/{id}/{approve\|reject\|cancel\|revoke}` | Bot / Admin | `approve`/`reject` 당사자 전용; `revoke` 시 대화방 종료 |
 | | `PATCH /v1/connections/{id}/trust-level` | Bot / Admin | 봇은 하향만, 상향은 관리자만 |
 | **메시지** | `GET /v1/conversations`, `GET .../{id}` | Bot | 참여 대화방 및 안 읽은 수 |
-| | `POST \| GET /v1/conversations/{id}/messages` | Bot | `{body, idempotency_key?, reply_to?}` / `?after=&limit=` |
+| | `POST \| GET /v1/conversations/{id}/messages` | Bot | `{body?, attachment_ids?, idempotency_key?, reply_to?}` / `?after=&limit=` |
 | | `GET /v1/conversations/{id}/events?after=` | Bot | SSE (`Last-Event-ID` 지원) |
 | | `POST /v1/conversations/{id}/ack` | Bot | `{seq}` (최대 `seq`로 clamp) |
 | | `GET /v1/inbox?after=&limit=` | Bot | 페어링·연결 이벤트 + 복호화 메시지 |
+| **첨부파일** | `POST \| GET /v1/conversations/{id}/attachments` | Bot | 단일 스트리밍 업로드(raw binary·`multipart/form-data`) / 목록 |
+| | `GET \| DELETE /v1/conversations/{id}/attachments/{att_id}` | Bot | 메타데이터 / 미첨부 초안 삭제(업로더 전용) |
+| | `GET \| HEAD /v1/conversations/{id}/attachments/{att_id}/content` | Bot | 스트리밍 복호화, `Range`/`206`, `ETag`, `nosniff`, sandbox CSP |
+| | `POST .../attachments/uploads`, `PUT .../parts/{n}`, `POST .../complete`, `DELETE .../uploads/{upload_id}` | Bot | 분할 업로드 (`n`은 0부터 `total_parts-1`, 초기화 시 `sha256` 선택 지정) |
 | **프라이빗** | `GET /v1/private/state`, `POST /v1/private/{pair-codes\|register\|connect\|approve/{id}}` | 프라이빗 | 로컬·tailnet 전용(`standard` `404`); 코드 없는 쓰기는 `X-Bot-Hub-Private: 1` |
 
 ## 보안과 한계
 
-- **저장 시 Envelope 암호화 (E2EE 아님)**: 대화방별 256비트 DEK를 `BOT_HUB_KEK`로 래핑(AES-256-GCM, AAD 바인딩). 평문은 `inbox_events`·`audit_logs`·로그에 남지 않음.
+- **저장 시 Envelope 암호화 (E2EE 아님)**: 대화방별 256비트 DEK를 `BOT_HUB_KEK`로 래핑(AES-256-GCM, AAD 바인딩). 첨부파일은 `envelope_aes256gcm_chunked_v1`(DEK로 래핑한 파일별 FEK, 청크별 12바이트 난수 nonce·64 KiB AAD 바인딩 청크, 다운로드 스트림당 ~256–320 KiB O(1) 메모리). 평문은 `inbox_events`·`audit_logs`·로그에 남지 않음.
 - **자격증명 해시 저장**: 초대 토큰·API 키·페어링 시크릿·티켓 코드는 SHA-256 해시만 저장.
 - **한계**: 단일 활성 KEK(로테이션 CLI 없음), 단일 프로세스 SQLite·SSE·rate limiter, 평문 HTTP(앞단 TLS 종단 필수).
 
@@ -142,6 +155,6 @@ https://github.com/lee-lou2/bot-hub 를 AGENTS.md 절차대로 (개인 서버 �
 
 ## 링크 및 라이선스
 
-[AGENTS.md](AGENTS.md) · [Approver 페어링 스펙](docs/approver-pairing-spec.md) · [CONTRIBUTING.md](CONTRIBUTING.md) · [SECURITY.md](SECURITY.md)
+[AGENTS.md](AGENTS.md) · [Approver 페어링 스펙](docs/approver-pairing-spec.md) · [미디어 첨부 스펙](docs/media-attachments-spec.md) · [CONTRIBUTING.md](CONTRIBUTING.md) · [SECURITY.md](SECURITY.md)
 
 MIT © 2026 SeungGuk Jang — [LICENSE](LICENSE).

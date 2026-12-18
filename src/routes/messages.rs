@@ -1,4 +1,4 @@
-use std::{convert::Infallible, time::Duration};
+use std::{collections::HashMap, convert::Infallible, time::Duration};
 
 use axum::{
     extract::{Path, Query, State},
@@ -17,19 +17,23 @@ use crate::{
     crypto::{WrappedDek, SCHEME_ENVELOPE_V1},
     error::{AppError, AppJson, AppResult},
     events::LiveEvent,
-    models::{ConversationRecord, NewAuditLog, CONN_SCOPE_READ, CONN_SCOPE_SEND},
+    media::MediaStore,
+    models::{ConversationRecord, NewAuditLog, StoredAttachment, CONN_SCOPE_READ, CONN_SCOPE_SEND},
     state::AppState,
     store::InsertMessageInput,
 };
 
 #[derive(Deserialize)]
 pub struct SendMessageReq {
+    #[serde(default)]
     pub body: String,
     pub idempotency_key: Option<String>,
     pub reply_to: Option<String>,
+    #[serde(default)]
+    pub attachment_ids: Vec<String>,
 }
 
-async fn require_member_and_conversation(
+pub(crate) async fn require_member_and_conversation(
     state: &AppState,
     conv_id: &str,
     bot_id: &str,
@@ -48,7 +52,7 @@ async fn require_member_and_conversation(
     Ok(conv)
 }
 
-async fn require_connection_scope(
+pub(crate) async fn require_connection_scope(
     state: &AppState,
     conv: &ConversationRecord,
     required_scope: &str,
@@ -67,40 +71,12 @@ async fn require_connection_scope(
     Ok(())
 }
 
-pub async fn send_message(
-    auth: BotAuth,
-    State(state): State<AppState>,
-    Path(conv_id): Path<String>,
-    AppJson(req): AppJson<SendMessageReq>,
-) -> AppResult<(StatusCode, Json<serde_json::Value>)> {
-    auth.require_scope("messages:write")?;
-    if req.body.is_empty() {
-        return Err(AppError::bad_request(
-            "empty_body",
-            "message body must not be empty",
-        ));
-    }
-    if req.body.len() > state.config.max_body_bytes {
-        return Err(AppError::payload_too_large(
-            "message body exceeds maximum allowed size",
-        ));
-    }
-    let idem_key = req
-        .idempotency_key
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(str::to_string);
-    if let Some(ref k) = idem_key {
-        if k.len() > 128 {
-            return Err(AppError::bad_request(
-                "invalid_idempotency_key",
-                "idempotency_key must be at most 128 characters",
-            ));
-        }
-    }
-
-    let conv = require_member_and_conversation(&state, &conv_id, &auth.bot.id).await?;
+pub(crate) async fn require_send_permission(
+    state: &AppState,
+    conv_id: &str,
+    bot_id: &str,
+) -> AppResult<ConversationRecord> {
+    let conv = require_member_and_conversation(state, conv_id, bot_id).await?;
     if conv.status != "active" {
         return Err(AppError::forbidden(
             "conversation_closed",
@@ -134,6 +110,55 @@ pub async fn send_message(
             ));
         }
     }
+    Ok(conv)
+}
+
+pub async fn send_message(
+    auth: BotAuth,
+    State(state): State<AppState>,
+    Path(conv_id): Path<String>,
+    AppJson(req): AppJson<SendMessageReq>,
+) -> AppResult<(StatusCode, Json<serde_json::Value>)> {
+    auth.require_scope("messages:write")?;
+    if req.body.is_empty() && req.attachment_ids.is_empty() {
+        return Err(AppError::bad_request(
+            "empty_body",
+            "message body or at least one attachment_id is required",
+        ));
+    }
+    if req.body.len() > state.config.max_body_bytes {
+        return Err(AppError::payload_too_large(
+            "message body exceeds maximum allowed size",
+        ));
+    }
+    if req.attachment_ids.len() > state.config.max_attachments_per_message {
+        return Err(AppError::bad_request(
+            "too_many_attachments",
+            format!(
+                "at most {} attachments are allowed per message",
+                state.config.max_attachments_per_message
+            ),
+        ));
+    }
+    for att_id in &req.attachment_ids {
+        MediaStore::validate_attachment_id(att_id)?;
+    }
+    let idem_key = req
+        .idempotency_key
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+    if let Some(ref k) = idem_key {
+        if k.len() > 128 {
+            return Err(AppError::bad_request(
+                "invalid_idempotency_key",
+                "idempotency_key must be at most 128 characters",
+            ));
+        }
+    }
+
+    let conv = require_send_permission(&state, &conv_id, &auth.bot.id).await?;
 
     // Fast-path idempotency check before encrypting a fresh ciphertext.
     if let Some(ref k) = idem_key {
@@ -142,7 +167,12 @@ pub async fn send_message(
             .find_message_by_idempotency(&conv_id, &auth.bot.id, k)
             .await?
         {
-            let view = state.decrypt_stored_message(&conv, &existing)?;
+            let atts_map = state
+                .store
+                .list_attachments_for_messages(std::slice::from_ref(&existing.id))
+                .await?;
+            let atts = atts_map.get(&existing.id).map(Vec::as_slice).unwrap_or(&[]);
+            let view = state.decrypt_stored_message_with_attachments(&conv, &existing, atts)?;
             return Ok((
                 StatusCode::OK,
                 Json(json!({ "message": view, "idempotent_replay": true })),
@@ -173,10 +203,15 @@ pub async fn send_message(
             nonce: enc.nonce,
             ciphertext: enc.ciphertext,
             aad_version: enc.aad_version,
+            attachment_ids: req.attachment_ids,
         })
         .await?;
 
-    let view = state.decrypt_stored_message(&conv, &outcome.message)?;
+    let view = state.decrypt_stored_message_with_attachments(
+        &conv,
+        &outcome.message,
+        &outcome.attachments,
+    )?;
     if !outcome.created {
         return Ok((
             StatusCode::OK,
@@ -184,13 +219,14 @@ pub async fn send_message(
         ));
     }
 
-    // Store metadata-only inbox event (NO plaintext stored in inbox_events!).
+    // Store metadata-only inbox event (NO plaintext or filenames stored in inbox_events!).
     let members = state.store.list_conversation_member_ids(&conv.id).await?;
     let inbox_meta = json!({
         "message_id": view.id,
         "message_seq": view.seq,
         "sender_bot_id": view.sender_bot_id,
         "reply_to": view.reply_to,
+        "attachment_count": view.attachments.len(),
     });
     for member_id in members {
         if member_id != auth.bot.id {
@@ -226,6 +262,7 @@ pub async fn send_message(
             detail: Some(json!({
                 "message_id": outcome.message.id,
                 "seq": outcome.message.seq,
+                "attachment_count": view.attachments.len(),
             })),
         })
         .await;
@@ -253,15 +290,24 @@ pub async fn list_messages(
     require_connection_scope(&state, &conv, CONN_SCOPE_READ).await?;
     let after = q.after.unwrap_or(0).max(0);
     let limit = q.limit.unwrap_or(50).clamp(1, 200);
-    let rows = state
+    let mut rows = state
         .store
         .list_messages(&conv.id, after, limit + 1)
         .await?;
     let has_more = rows.len() as i64 > limit;
-    let take_len = if has_more { limit as usize } else { rows.len() };
-    let mut messages = Vec::with_capacity(take_len);
-    for row in rows.into_iter().take(take_len) {
-        messages.push(state.decrypt_stored_message(&conv, &row)?);
+    if has_more {
+        rows.truncate(limit as usize);
+    }
+    let msg_ids: Vec<String> = rows.iter().map(|m| m.id.clone()).collect();
+    let att_map: HashMap<String, Vec<StoredAttachment>> = if msg_ids.is_empty() {
+        HashMap::new()
+    } else {
+        state.store.list_attachments_for_messages(&msg_ids).await?
+    };
+    let mut messages = Vec::with_capacity(rows.len());
+    for row in rows {
+        let atts = att_map.get(&row.id).map(Vec::as_slice).unwrap_or(&[]);
+        messages.push(state.decrypt_stored_message_with_attachments(&conv, &row, atts)?);
     }
     let next_cursor = messages.last().map(|m| m.seq);
     Ok(Json(json!({
@@ -305,11 +351,18 @@ pub async fn stream_events(
             .store
             .list_messages(&conv.id, cursor.max(0), 200)
             .await?;
+        let msg_ids: Vec<String> = missed.iter().map(|m| m.id.clone()).collect();
+        let att_map: HashMap<String, Vec<StoredAttachment>> = if msg_ids.is_empty() {
+            HashMap::new()
+        } else {
+            state.store.list_attachments_for_messages(&msg_ids).await?
+        };
         for row in missed {
             if row.seq > max_replayed_seq {
                 max_replayed_seq = row.seq;
             }
-            if let Ok(view) = state.decrypt_stored_message(&conv, &row) {
+            let atts = att_map.get(&row.id).map(Vec::as_slice).unwrap_or(&[]);
+            if let Ok(view) = state.decrypt_stored_message_with_attachments(&conv, &row, atts) {
                 let data = serde_json::to_string(&json!({ "message": view })).unwrap_or_default();
                 initial_events.push(Ok(Event::default()
                     .event("message.created")

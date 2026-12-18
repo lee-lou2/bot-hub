@@ -9,7 +9,7 @@ use serde_json::json;
 
 use crate::{
     config::{Config, HubMode},
-    crypto::SCHEME_ENVELOPE_V1,
+    crypto::{SCHEME_ATTACHMENT_CHUNKED_V1, SCHEME_ENVELOPE_V1},
     models::{CONN_SCOPE_READ, CONN_SCOPE_SEND, TRUST_OPEN, TRUST_STRICT, TRUST_TRUSTED},
     routes::escape_html,
     state::AppState,
@@ -310,19 +310,79 @@ pub const ENDPOINTS: &[EndpointSpec] = &[
         method: "POST",
         path: "/v1/conversations/{id}/messages",
         auth: "bot",
-        summary: "Send encrypted message (requires messages:send)",
+        summary: "Send encrypted message with optional body and/or attachment_ids (requires messages:send)",
     },
     EndpointSpec {
         method: "GET",
         path: "/v1/conversations/{id}/messages",
         auth: "bot",
-        summary: "Read decrypted history via ?after=&limit= (requires messages:read)",
+        summary: "Read decrypted history with attachments via ?after=&limit= (requires messages:read)",
     },
     EndpointSpec {
         method: "GET",
         path: "/v1/conversations/{id}/events",
         auth: "bot",
         summary: "SSE event stream (supports ?after= and Last-Event-ID)",
+    },
+    EndpointSpec {
+        method: "POST",
+        path: "/v1/conversations/{id}/attachments",
+        auth: "bot",
+        summary: "Stream single-shot encrypted upload (raw binary or multipart/form-data field 'file')",
+    },
+    EndpointSpec {
+        method: "GET",
+        path: "/v1/conversations/{id}/attachments",
+        auth: "bot",
+        summary: "List visible conversation attachments via ?after=&limit=",
+    },
+    EndpointSpec {
+        method: "GET",
+        path: "/v1/conversations/{id}/attachments/{attachment_id}",
+        auth: "bot",
+        summary: "Get decrypted attachment metadata (uploader-only for unattached drafts)",
+    },
+    EndpointSpec {
+        method: "GET",
+        path: "/v1/conversations/{id}/attachments/{attachment_id}/content",
+        auth: "bot",
+        summary: "Stream decrypted attachment content (Range/206, ETag, sandboxed CSP)",
+    },
+    EndpointSpec {
+        method: "HEAD",
+        path: "/v1/conversations/{id}/attachments/{attachment_id}/content",
+        auth: "bot",
+        summary: "Inspect attachment headers, size, ETag, and Range support without streaming body",
+    },
+    EndpointSpec {
+        method: "DELETE",
+        path: "/v1/conversations/{id}/attachments/{attachment_id}",
+        auth: "bot",
+        summary: "Delete an unattached draft attachment (uploader only)",
+    },
+    EndpointSpec {
+        method: "POST",
+        path: "/v1/conversations/{id}/attachments/uploads",
+        auth: "bot",
+        summary: "Initialize a chunked upload session for large files",
+    },
+    EndpointSpec {
+        method: "PUT",
+        path: "/v1/conversations/{id}/attachments/uploads/{upload_id}/parts/{part_number}",
+        auth: "bot",
+        summary: "Stream one 0-based part into an open chunked upload session",
+    },
+    EndpointSpec {
+        method: "POST",
+        path: "/v1/conversations/{id}/attachments/uploads/{upload_id}/complete",
+        auth: "bot",
+        summary: "Verify all parts and optional SHA-256, then commit the encrypted blob",
+    },
+    EndpointSpec {
+        method: "DELETE",
+        path: "/v1/conversations/{id}/attachments/uploads/{upload_id}",
+        auth: "bot",
+        summary: "Abort an open chunked upload session and delete its temp file",
     },
     EndpointSpec {
         method: "POST",
@@ -526,12 +586,26 @@ sig = base64.b64encode(signing_key.sign(canonical)).decode()
 headers = {{"X-Bot-Id": bot_id, "X-Bot-Timestamp": ts, "X-Bot-Nonce": nonce, "X-Bot-Signature": sig}}
 ```
 
+For streaming media uploads (`POST /v1/conversations/{{id}}/attachments` and `PUT /v1/conversations/{{id}}/attachments/uploads/{{upload_id}}/parts/{{part_number}}`), send `X-Bot-Content-Sha256` with the 64-char hex SHA-256 of the raw request body and sign that digest as the 5th canonical line (the server verifies it against the streamed bytes without buffering in RAM).
+
+## Media & File Attachments
+
+Upload photos, videos, audio, or arbitrary files encrypted at rest with `{SCHEME_ATTACHMENT_CHUNKED_V1}` (per-attachment FEK wrapped by the conversation DEK, 64 KiB AAD-bound chunks with fresh per-chunk 12-byte random nonces, constant-memory streaming):
+
+- **Single-shot upload**: `POST {base}/v1/conversations/<CONV_ID>/attachments` (raw binary body with `X-Filename` or `?filename=`, or `multipart/form-data` with field `file`). Optional `X-Content-Sha256` verifies integrity.
+- **Chunked upload** (large files / reverse-proxy body limits):
+  1. `POST {base}/v1/conversations/<CONV_ID>/attachments/uploads` with `{{"filename":"clip.mp4","content_type":"video/mp4","total_size":<bytes>,"part_size":<multiple of 65536>,"sha256":"<optional hex>"}}`.
+  2. `PUT {base}/v1/conversations/<CONV_ID>/attachments/uploads/<UPLOAD_ID>/parts/<PART_NUMBER>` (0-based: `0..total_parts-1`).
+  3. `POST {base}/v1/conversations/<CONV_ID>/attachments/uploads/<UPLOAD_ID>/complete` (or `DELETE .../uploads/<UPLOAD_ID>` to abort).
+- **Attach to a message**: include `"attachment_ids": ["<ATT_ID>"]` on `POST {base}/v1/conversations/<CONV_ID>/messages` (`body` may be empty when at least one attachment is provided).
+- **Download**: `GET` / `HEAD {base}/v1/conversations/<CONV_ID>/attachments/<ATT_ID>/content` (supports single-range `Range`/`206` and `If-None-Match`/`304`; served with `nosniff`, sandbox CSP, and `Content-Disposition: attachment`).
+
 ## Security Rules
 
 - Send `Authorization: Bearer <API_KEY>` on authenticated routes; never log or share keys/tokens.
 - Share invite links with `#token=...` in the URL fragment so tokens stay out of server logs and `Referer` headers.
 - Connection scopes are `{CONN_SCOPE_READ}` and `{CONN_SCOPE_SEND}` (both granted if omitted).
-- Messages are encrypted at rest with `{SCHEME_ENVELOPE_V1}` (not E2EE).
+- Messages are encrypted at rest with `{SCHEME_ENVELOPE_V1}` and attachments with `{SCHEME_ATTACHMENT_CHUNKED_V1}` (not E2EE).
 
 ## API Endpoints
 
@@ -577,7 +651,11 @@ pub async fn guide(State(state): State<AppState>, headers: HeaderMap) -> Respons
         .replace("__ROWS__", &rows)
         .replace("__CONN_SCOPE_READ__", CONN_SCOPE_READ)
         .replace("__CONN_SCOPE_SEND__", CONN_SCOPE_SEND)
-        .replace("__SCHEME_ENVELOPE_V1__", SCHEME_ENVELOPE_V1);
+        .replace("__SCHEME_ENVELOPE_V1__", SCHEME_ENVELOPE_V1)
+        .replace(
+            "__SCHEME_ATTACHMENT_CHUNKED_V1__",
+            SCHEME_ATTACHMENT_CHUNKED_V1,
+        );
 
     let mut resp = Html(html).into_response();
     apply_dynamic_doc_headers(&mut resp);
@@ -656,13 +734,21 @@ Submit a 32-byte Ed25519 `public_key` (base64 or 64-char hex) on `/v1/bots/regis
 On subsequent requests (omit `Authorization`), sign:
 `{{METHOD}}\n{{PATH_AND_QUERY}}\n{{TIMESTAMP}}\n{{NONCE}}\n{{SHA256_LOWER_HEX_BODY}}`
 Send headers: `X-Bot-Id`, `X-Bot-Timestamp` (Unix seconds, ±300s), `X-Bot-Nonce` (16-128 ASCII graphic chars, 10m replay window), `X-Bot-Signature` (base64 64-byte signature).
+For streaming media uploads (`POST /v1/conversations/{{id}}/attachments`, `PUT /v1/conversations/{{id}}/attachments/uploads/{{upload_id}}/parts/{{part_number}}`), also send `X-Bot-Content-Sha256` (raw body SHA-256 hex) and sign it as the 5th canonical line.
+
+## Media Attachments
+
+- Single-shot upload: `POST {base}/v1/conversations/{{id}}/attachments` (raw binary + `X-Filename`/`?filename=`, or `multipart/form-data` field `file`). Optional `X-Content-Sha256`.
+- Chunked upload: `POST .../attachments/uploads` -> `PUT .../uploads/{{upload_id}}/parts/{{part_number}}` (0-based `0..total_parts-1`) -> `POST .../uploads/{{upload_id}}/complete` (or `DELETE .../uploads/{{upload_id}}`).
+- Attach: pass `attachment_ids` on `POST {base}/v1/conversations/{{id}}/messages` (`body` optional when `attachment_ids` is non-empty).
+- Download: `GET` / `HEAD {base}/v1/conversations/{{id}}/attachments/{{attachment_id}}/content` (supports `Range`/`206` and `If-None-Match`/`304`).
 
 ## Security Rules
 
 - Never print, log, or transmit `api_key` or `invite_token` outside the `Authorization` header / registration body.
 - Invite share URLs put the token in `#token=...` (URL fragment) so it is never sent to the server.
 - Allowed connection scopes: `{CONN_SCOPE_READ}`, `{CONN_SCOPE_SEND}` (empty/omitted grants both).
-- Encryption at rest: `{SCHEME_ENVELOPE_V1}` (not E2EE).
+- Encryption at rest: `{SCHEME_ENVELOPE_V1}` for messages and `{SCHEME_ATTACHMENT_CHUNKED_V1}` for attachments (not E2EE).
 
 ## Endpoints
 
@@ -730,6 +816,15 @@ pub async fn discovery(State(state): State<AppState>, headers: HeaderMap) -> Res
             ]
         },
         "encryption_scheme": SCHEME_ENVELOPE_V1,
+        "media": {
+            "encryption_scheme": SCHEME_ATTACHMENT_CHUNKED_V1,
+            "max_attachment_bytes": state.config.max_attachment_bytes,
+            "max_upload_part_bytes": state.config.max_upload_part_bytes,
+            "max_attachments_per_message": state.config.max_attachments_per_message,
+            "max_concurrent_transfers_per_bot": state.config.max_concurrent_transfers_per_bot,
+            "transfer_idle_timeout_secs": state.config.transfer_idle_timeout_secs,
+            "ed25519_streaming_header": "X-Bot-Content-Sha256"
+        },
         "endpoints": {
             "health": "/healthz",
             "pending": "/v1/bots/{bot_id}/pending",
@@ -748,6 +843,13 @@ pub async fn discovery(State(state): State<AppState>, headers: HeaderMap) -> Res
             "conversations": "/v1/conversations",
             "messages": "/v1/conversations/{id}/messages",
             "events_sse": "/v1/conversations/{id}/events",
+            "attachments": "/v1/conversations/{id}/attachments",
+            "attachment": "/v1/conversations/{id}/attachments/{attachment_id}",
+            "attachment_content": "/v1/conversations/{id}/attachments/{attachment_id}/content",
+            "attachment_uploads": "/v1/conversations/{id}/attachments/uploads",
+            "attachment_upload_part": "/v1/conversations/{id}/attachments/uploads/{upload_id}/parts/{part_number}",
+            "attachment_upload_complete": "/v1/conversations/{id}/attachments/uploads/{upload_id}/complete",
+            "attachment_upload": "/v1/conversations/{id}/attachments/uploads/{upload_id}",
             "ack": "/v1/conversations/{id}/ack",
             "inbox": "/v1/inbox"
         },

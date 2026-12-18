@@ -1,5 +1,7 @@
 pub mod sqlite;
 
+use std::collections::{HashMap, HashSet};
+
 use async_trait::async_trait;
 
 use crate::{
@@ -8,7 +10,8 @@ use crate::{
     models::{
         ApiKeyMeta, AuditLogRecord, AuthenticatedKey, BotDirectoryEntry, BotRecord,
         ConnectionRecord, ConversationRecord, ConversationView, InboxEventRecord, InviteRecord,
-        NewAuditLog, PairingRequestRecord, PairingTicketRecord, StoredMessage,
+        NewAuditLog, PairingRequestRecord, PairingTicketRecord, StoredAttachment, StoredMessage,
+        UploadSessionRecord,
     },
 };
 
@@ -158,12 +161,70 @@ pub struct InsertMessageInput {
     pub nonce: String,
     pub ciphertext: String,
     pub aad_version: i64,
+    pub attachment_ids: Vec<String>,
 }
 
 #[derive(Debug, Clone)]
 pub struct InsertMessageOutcome {
     pub message: StoredMessage,
+    pub attachments: Vec<StoredAttachment>,
     pub created: bool,
+}
+
+#[derive(Debug, Clone)]
+pub struct InsertAttachmentInput {
+    pub id: String,
+    pub conversation_id: String,
+    pub uploader_bot_id: String,
+    pub message_id: Option<String>,
+    pub kind: String,
+    pub detected_content_type: Option<String>,
+    pub size_bytes: i64,
+    pub encrypted_size_bytes: i64,
+    pub chunk_size: i64,
+    pub chunk_count: i64,
+    pub sha256: String,
+    pub encryption_scheme: String,
+    pub key_id: Option<String>,
+    pub wrapped_fek: String,
+    pub fek_nonce: String,
+    pub nonce_prefix: String,
+    pub meta_nonce: String,
+    pub meta_ciphertext: String,
+    pub aad_version: i64,
+    pub status: String,
+    pub expires_at: Option<String>,
+}
+
+#[derive(Debug, Clone)]
+pub struct CreateUploadSessionInput {
+    pub id: String,
+    pub attachment_id: String,
+    pub conversation_id: String,
+    pub uploader_bot_id: String,
+    pub total_size: i64,
+    pub part_size: i64,
+    pub total_parts: i64,
+    pub expected_sha256: Option<String>,
+    pub wrapped_fek: String,
+    pub fek_nonce: String,
+    pub nonce_prefix: String,
+    pub meta_nonce: String,
+    pub meta_ciphertext: String,
+    pub expires_at: String,
+}
+
+#[derive(Debug, Clone, Copy, Default)]
+pub struct MediaStorageUsage {
+    pub total_bytes: u64,
+    pub conversation_bytes: u64,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct ExpiredMediaCleanup {
+    pub expired_upload_session_ids: Vec<String>,
+    pub deleted_orphan_attachment_ids: Vec<String>,
+    pub expired_retained_attachment_ids: Vec<String>,
 }
 
 #[async_trait]
@@ -264,6 +325,63 @@ pub trait Store: Send + Sync {
         limit: i64,
     ) -> AppResult<Vec<StoredMessage>>;
     async fn get_message_by_id(&self, msg_id: &str) -> AppResult<Option<StoredMessage>>;
+
+    async fn insert_attachment(
+        &self,
+        input: InsertAttachmentInput,
+        max_total_bytes: u64,
+        max_conv_bytes: u64,
+    ) -> AppResult<StoredAttachment>;
+    async fn get_attachment(&self, attachment_id: &str) -> AppResult<Option<StoredAttachment>>;
+    async fn list_attachments_for_conversation(
+        &self,
+        conv_id: &str,
+        viewer_bot_id: &str,
+        after_seq: i64,
+        limit: i64,
+    ) -> AppResult<Vec<StoredAttachment>>;
+    async fn list_attachments_for_messages(
+        &self,
+        message_ids: &[String],
+    ) -> AppResult<HashMap<String, Vec<StoredAttachment>>>;
+    async fn delete_unattached_attachment(
+        &self,
+        conv_id: &str,
+        attachment_id: &str,
+        uploader_bot_id: &str,
+    ) -> AppResult<StoredAttachment>;
+    async fn media_storage_usage(&self, conv_id: &str) -> AppResult<MediaStorageUsage>;
+    async fn list_live_attachment_ids(&self) -> AppResult<HashSet<String>>;
+    async fn list_open_upload_session_ids(&self) -> AppResult<HashSet<String>>;
+    async fn create_upload_session(
+        &self,
+        input: CreateUploadSessionInput,
+        max_total_bytes: u64,
+        max_conv_bytes: u64,
+    ) -> AppResult<UploadSessionRecord>;
+    async fn get_upload_session(&self, upload_id: &str) -> AppResult<Option<UploadSessionRecord>>;
+    async fn mark_upload_part_received(
+        &self,
+        upload_id: &str,
+        part_number: u32,
+    ) -> AppResult<UploadSessionRecord>;
+    async fn complete_upload_session(
+        &self,
+        upload_id: &str,
+        attachment: InsertAttachmentInput,
+        max_total_bytes: u64,
+        max_conv_bytes: u64,
+    ) -> AppResult<StoredAttachment>;
+    async fn abort_upload_session(
+        &self,
+        conv_id: &str,
+        upload_id: &str,
+        uploader_bot_id: &str,
+    ) -> AppResult<UploadSessionRecord>;
+    async fn expire_stale_media(
+        &self,
+        retention_before_rfc3339: Option<&str>,
+    ) -> AppResult<ExpiredMediaCleanup>;
 
     async fn push_inbox_event(
         &self,

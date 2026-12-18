@@ -10,7 +10,7 @@ use serde_json::json;
 use crate::{
     auth::BotAuth,
     error::AppResult,
-    models::{InboxEventView, CONN_SCOPE_READ},
+    models::{InboxEventView, StoredAttachment, CONN_SCOPE_READ},
     state::AppState,
 };
 
@@ -28,17 +28,30 @@ pub async fn poll_inbox(
     auth.require_scope("messages:read")?;
     let after = q.after.unwrap_or(0).max(0);
     let limit = q.limit.unwrap_or(50).clamp(1, 200);
-    let rows = state
+    let mut rows = state
         .store
         .list_inbox_events(&auth.bot.id, after, limit + 1)
         .await?;
     let has_more = rows.len() as i64 > limit;
-    let take_len = if has_more { limit as usize } else { rows.len() };
+    if has_more {
+        rows.truncate(limit as usize);
+    }
 
     let mut conv_cache = HashMap::new();
-    let mut events = Vec::with_capacity(take_len);
+    let msg_ids: Vec<String> = rows
+        .iter()
+        .filter(|r| r.event_type == "message.created" && r.conversation_id.is_some())
+        .map(|r| r.resource_id.clone())
+        .collect();
+    let att_map: HashMap<String, Vec<StoredAttachment>> = if msg_ids.is_empty() {
+        HashMap::new()
+    } else {
+        state.store.list_attachments_for_messages(&msg_ids).await?
+    };
 
-    for row in rows.into_iter().take(take_len) {
+    let mut events = Vec::with_capacity(rows.len());
+
+    for row in rows {
         let mut payload = row.payload;
         if row.event_type == "message.created" {
             if let Some(ref conv_id) = row.conversation_id {
@@ -72,7 +85,13 @@ pub async fn poll_inbox(
                 }
                 if let Some(Some(conv)) = conv_cache.get(conv_id) {
                     if let Some(stored) = state.store.get_message_by_id(&row.resource_id).await? {
-                        if let Ok(view) = state.decrypt_stored_message(conv, &stored) {
+                        let atts = att_map
+                            .get(&row.resource_id)
+                            .map(Vec::as_slice)
+                            .unwrap_or(&[]);
+                        if let Ok(view) =
+                            state.decrypt_stored_message_with_attachments(conv, &stored, atts)
+                        {
                             if let Some(obj) = payload.as_object_mut() {
                                 obj.insert("message".to_string(), json!(view));
                             }

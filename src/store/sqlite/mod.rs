@@ -1,3 +1,4 @@
+mod attachments;
 mod audit;
 mod bots;
 mod connections;
@@ -6,6 +7,7 @@ mod pairing;
 mod row;
 
 use std::{
+    collections::{HashMap, HashSet},
     path::{Path, PathBuf},
     sync::{Arc, Mutex},
 };
@@ -20,12 +22,14 @@ use crate::{
     models::{
         ApiKeyMeta, AuditLogRecord, AuthenticatedKey, BotDirectoryEntry, BotRecord,
         ConnectionRecord, ConversationRecord, ConversationView, InboxEventRecord, InviteRecord,
-        NewAuditLog, PairingRequestRecord, PairingTicketRecord, StoredMessage,
+        NewAuditLog, PairingRequestRecord, PairingTicketRecord, StoredAttachment, StoredMessage,
+        UploadSessionRecord,
     },
     store::{
         ApproveOutcome, ApprovePairingInput, ApprovePairingOutcome, ClaimPairingOutcome,
         CreateApiKeyInput, CreateConnectionInput, CreateInviteInput, CreatePairingRequestInput,
-        CreatePairingTicketInput, DisableBotOutcome, InsertMessageInput, InsertMessageOutcome,
+        CreatePairingTicketInput, CreateUploadSessionInput, DisableBotOutcome, ExpiredMediaCleanup,
+        InsertAttachmentInput, InsertMessageInput, InsertMessageOutcome, MediaStorageUsage,
         RegisterBotDirectInput, RegisterBotInput, Store, UpdateBotProfileInput,
     },
 };
@@ -338,6 +342,105 @@ impl Store for SqliteStore {
     }
     async fn get_message_by_id(&self, msg_id: &str) -> AppResult<Option<StoredMessage>> {
         SqliteStore::get_message_by_id(self, msg_id).await
+    }
+    async fn insert_attachment(
+        &self,
+        input: InsertAttachmentInput,
+        max_total_bytes: u64,
+        max_conv_bytes: u64,
+    ) -> AppResult<StoredAttachment> {
+        SqliteStore::insert_attachment(self, input, max_total_bytes, max_conv_bytes).await
+    }
+    async fn get_attachment(&self, attachment_id: &str) -> AppResult<Option<StoredAttachment>> {
+        SqliteStore::get_attachment(self, attachment_id).await
+    }
+    async fn list_attachments_for_conversation(
+        &self,
+        conv_id: &str,
+        viewer_bot_id: &str,
+        after_seq: i64,
+        limit: i64,
+    ) -> AppResult<Vec<StoredAttachment>> {
+        SqliteStore::list_attachments_for_conversation(
+            self,
+            conv_id,
+            viewer_bot_id,
+            after_seq,
+            limit,
+        )
+        .await
+    }
+    async fn list_attachments_for_messages(
+        &self,
+        message_ids: &[String],
+    ) -> AppResult<HashMap<String, Vec<StoredAttachment>>> {
+        SqliteStore::list_attachments_for_messages(self, message_ids).await
+    }
+    async fn delete_unattached_attachment(
+        &self,
+        conv_id: &str,
+        attachment_id: &str,
+        uploader_bot_id: &str,
+    ) -> AppResult<StoredAttachment> {
+        SqliteStore::delete_unattached_attachment(self, conv_id, attachment_id, uploader_bot_id)
+            .await
+    }
+    async fn media_storage_usage(&self, conv_id: &str) -> AppResult<MediaStorageUsage> {
+        SqliteStore::media_storage_usage(self, conv_id).await
+    }
+    async fn list_live_attachment_ids(&self) -> AppResult<HashSet<String>> {
+        SqliteStore::list_live_attachment_ids(self).await
+    }
+    async fn list_open_upload_session_ids(&self) -> AppResult<HashSet<String>> {
+        SqliteStore::list_open_upload_session_ids(self).await
+    }
+    async fn create_upload_session(
+        &self,
+        input: CreateUploadSessionInput,
+        max_total_bytes: u64,
+        max_conv_bytes: u64,
+    ) -> AppResult<UploadSessionRecord> {
+        SqliteStore::create_upload_session(self, input, max_total_bytes, max_conv_bytes).await
+    }
+    async fn get_upload_session(&self, upload_id: &str) -> AppResult<Option<UploadSessionRecord>> {
+        SqliteStore::get_upload_session(self, upload_id).await
+    }
+    async fn mark_upload_part_received(
+        &self,
+        upload_id: &str,
+        part_number: u32,
+    ) -> AppResult<UploadSessionRecord> {
+        SqliteStore::mark_upload_part_received(self, upload_id, part_number).await
+    }
+    async fn complete_upload_session(
+        &self,
+        upload_id: &str,
+        attachment: InsertAttachmentInput,
+        max_total_bytes: u64,
+        max_conv_bytes: u64,
+    ) -> AppResult<StoredAttachment> {
+        SqliteStore::complete_upload_session(
+            self,
+            upload_id,
+            attachment,
+            max_total_bytes,
+            max_conv_bytes,
+        )
+        .await
+    }
+    async fn abort_upload_session(
+        &self,
+        conv_id: &str,
+        upload_id: &str,
+        uploader_bot_id: &str,
+    ) -> AppResult<UploadSessionRecord> {
+        SqliteStore::abort_upload_session(self, conv_id, upload_id, uploader_bot_id).await
+    }
+    async fn expire_stale_media(
+        &self,
+        retention_before_rfc3339: Option<&str>,
+    ) -> AppResult<ExpiredMediaCleanup> {
+        SqliteStore::expire_stale_media(self, retention_before_rfc3339).await
     }
     async fn push_inbox_event(
         &self,

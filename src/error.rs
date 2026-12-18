@@ -82,10 +82,42 @@ impl AppError {
         }
     }
 
+    pub fn request_timeout(code: &'static str, message: impl Into<String>) -> Self {
+        Self::Api {
+            status: StatusCode::REQUEST_TIMEOUT,
+            code,
+            message: message.into(),
+        }
+    }
+
     pub fn payload_too_large(message: impl Into<String>) -> Self {
         Self::Api {
             status: StatusCode::PAYLOAD_TOO_LARGE,
             code: "payload_too_large",
+            message: message.into(),
+        }
+    }
+
+    pub fn range_not_satisfiable(message: impl Into<String>) -> Self {
+        Self::Api {
+            status: StatusCode::RANGE_NOT_SATISFIABLE,
+            code: "range_not_satisfiable",
+            message: message.into(),
+        }
+    }
+
+    pub fn insufficient_storage(code: &'static str, message: impl Into<String>) -> Self {
+        Self::Api {
+            status: StatusCode::INSUFFICIENT_STORAGE,
+            code,
+            message: message.into(),
+        }
+    }
+
+    pub fn service_unavailable(code: &'static str, message: impl Into<String>) -> Self {
+        Self::Api {
+            status: StatusCode::SERVICE_UNAVAILABLE,
+            code,
             message: message.into(),
         }
     }

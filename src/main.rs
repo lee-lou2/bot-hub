@@ -1,4 +1,4 @@
-use std::net::SocketAddr;
+use std::{net::SocketAddr, time::Duration};
 
 use tokio::net::TcpListener;
 use tracing_subscriber::{fmt, EnvFilter};
@@ -75,23 +75,54 @@ async fn main() {
         .public_url
         .clone()
         .unwrap_or_else(|| format!("http://{bind}"));
+    let cleaned = state.run_media_cleanup_once().await;
+    if cleaned > 0 {
+        tracing::info!(removed = cleaned, "startup media cleanup completed");
+    }
+
+    let (shutdown_tx, mut shutdown_rx) = tokio::sync::watch::channel(false);
+    let cleanup_state = state.clone();
+    let cleanup_handle = tokio::spawn(async move {
+        let mut interval = tokio::time::interval(Duration::from_secs(15 * 60));
+        interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        interval.tick().await;
+        loop {
+            tokio::select! {
+                _ = shutdown_rx.changed() => break,
+                _ = interval.tick() => {
+                    let removed = cleanup_state.run_media_cleanup_once().await;
+                    if removed > 0 {
+                        tracing::info!(removed, "media cleanup completed");
+                    }
+                }
+            }
+        }
+    });
+
     tracing::info!(
         ?mode,
         %bind,
         db = %cfg.db_path.display(),
+        media_dir = %cfg.media_dir.display(),
         guide_url = %format!("{display_base}/guide"),
         llms_txt = %format!("{display_base}/llms.txt"),
         discovery = %format!("{display_base}/.well-known/bot-hub.json"),
         "bot-hub listening"
     );
 
-    if let Err(e) = axum::serve(
+    let serve_res = axum::serve(
         listener,
         router.into_make_service_with_connect_info::<SocketAddr>(),
     )
-    .with_graceful_shutdown(shutdown_signal())
-    .await
-    {
+    .with_graceful_shutdown(async move {
+        shutdown_signal().await;
+        let _ = shutdown_tx.send(true);
+    })
+    .await;
+
+    let _ = cleanup_handle.await;
+
+    if let Err(e) = serve_res {
         eprintln!("server error: {e}");
         std::process::exit(1);
     }
