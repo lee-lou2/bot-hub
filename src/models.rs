@@ -1,0 +1,365 @@
+//! Domain records, API response views, scope constants, and input validators.
+
+use serde::{Deserialize, Serialize};
+
+use crate::error::{AppError, AppResult};
+
+pub const DEFAULT_BOT_SCOPE: &str = "bot:all";
+pub const CONN_SCOPE_READ: &str = "messages:read";
+pub const CONN_SCOPE_SEND: &str = "messages:send";
+
+pub fn validate_connection_scopes(scopes: Option<Vec<String>>) -> AppResult<Vec<String>> {
+    let raw = match scopes {
+        Some(v) if !v.is_empty() => v,
+        _ => {
+            return Ok(vec![
+                CONN_SCOPE_READ.to_string(),
+                CONN_SCOPE_SEND.to_string(),
+            ])
+        }
+    };
+    const ALLOWED: &[&str] = &[CONN_SCOPE_READ, CONN_SCOPE_SEND];
+    let mut out = Vec::with_capacity(raw.len());
+    for s in raw {
+        let trimmed = s.trim();
+        if !ALLOWED.contains(&trimmed) {
+            return Err(AppError::bad_request(
+                "invalid_scopes",
+                format!(
+                    "unknown connection scope '{trimmed}'; allowed: messages:read, messages:send"
+                ),
+            ));
+        }
+        if !out.iter().any(|x| x == trimmed) {
+            out.push(trimmed.to_string());
+        }
+    }
+    Ok(out)
+}
+
+pub fn validate_bot_type(bot_type: &str) -> AppResult<String> {
+    let s = bot_type.trim();
+    if s.is_empty() || s.len() > 64 {
+        return Err(AppError::bad_request(
+            "invalid_bot_type",
+            "bot_type must be 1..=64 characters",
+        ));
+    }
+    let bytes = s.as_bytes();
+    let first_ok = bytes[0].is_ascii_lowercase() || bytes[0].is_ascii_digit();
+    let rest_ok = bytes[1..]
+        .iter()
+        .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || *b == b'_' || *b == b'-');
+    if !first_ok || !rest_ok {
+        return Err(AppError::bad_request(
+            "invalid_bot_type",
+            "bot_type must match ^[a-z0-9][a-z0-9_-]{0,63}$",
+        ));
+    }
+    Ok(s.to_string())
+}
+
+pub fn validate_name(name: &str) -> AppResult<String> {
+    let s = name.trim();
+    let len = s.chars().count();
+    if len == 0 || len > 100 {
+        return Err(AppError::bad_request(
+            "invalid_name",
+            "name must be 1..=100 characters",
+        ));
+    }
+    if s.chars().any(|c| c.is_control()) {
+        return Err(AppError::bad_request(
+            "invalid_name",
+            "name must not contain control characters",
+        ));
+    }
+    Ok(s.to_string())
+}
+
+pub fn validate_description(desc: Option<&str>) -> AppResult<Option<String>> {
+    match desc {
+        None => Ok(None),
+        Some(raw) => {
+            let s = raw.trim();
+            if s.is_empty() {
+                return Ok(None);
+            }
+            if s.chars().count() > 500 {
+                return Err(AppError::bad_request(
+                    "invalid_description",
+                    "description must be at most 500 characters",
+                ));
+            }
+            Ok(Some(s.to_string()))
+        }
+    }
+}
+
+pub fn validate_scopes(scopes: &[String]) -> AppResult<Vec<String>> {
+    const ALLOWED: &[&str] = &[
+        "bot:all",
+        "bots:read",
+        "keys:write",
+        "connections:read",
+        "connections:write",
+        "messages:read",
+        "messages:write",
+    ];
+    if scopes.is_empty() {
+        return Err(AppError::bad_request(
+            "invalid_scopes",
+            "scopes must not be empty",
+        ));
+    }
+    let mut out = Vec::with_capacity(scopes.len());
+    for s in scopes {
+        let trimmed = s.trim();
+        if !ALLOWED.contains(&trimmed) {
+            return Err(AppError::bad_request(
+                "invalid_scopes",
+                format!("unknown scope '{trimmed}'"),
+            ));
+        }
+        if !out.iter().any(|x| x == trimmed) {
+            out.push(trimmed.to_string());
+        }
+    }
+    Ok(out)
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct InviteRecord {
+    pub id: String,
+    pub bound_bot_type: Option<String>,
+    pub bound_name: Option<String>,
+    pub created_by: String,
+    pub expires_at: String,
+    pub used_at: Option<String>,
+    pub used_by_bot_id: Option<String>,
+    pub revoked_at: Option<String>,
+    pub created_at: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct BotRecord {
+    pub id: String,
+    pub bot_type: String,
+    pub name: String,
+    pub description: Option<String>,
+    pub status: String,
+    pub created_at: String,
+    pub disabled_at: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct BotDirectoryEntry {
+    pub id: String,
+    pub bot_type: String,
+    pub name: String,
+    pub description: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ApiKeyMeta {
+    pub id: String,
+    pub bot_id: String,
+    pub key_prefix: String,
+    pub scopes: Vec<String>,
+    pub expires_at: Option<String>,
+    pub revoked_at: Option<String>,
+    pub last_used_at: Option<String>,
+    pub created_at: String,
+}
+
+#[derive(Debug, Clone)]
+pub struct AuthenticatedKey {
+    pub key_id: String,
+    pub bot: BotRecord,
+    pub scopes: Vec<String>,
+    pub expires_at: Option<String>,
+    pub revoked_at: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ConnectionRecord {
+    pub id: String,
+    pub bot_a_id: String,
+    pub bot_b_id: String,
+    pub requested_by_type: String,
+    pub requested_by_id: String,
+    pub purpose: Option<String>,
+    pub scopes: Vec<String>,
+    pub status: String,
+    pub approved_a_at: Option<String>,
+    pub approved_b_at: Option<String>,
+    pub conversation_id: Option<String>,
+    pub expires_at: String,
+    pub resolved_at: Option<String>,
+    pub resolved_by: Option<String>,
+    pub created_at: String,
+    pub updated_at: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ConnectionView {
+    #[serde(flatten)]
+    pub record: ConnectionRecord,
+    pub needs_my_approval: bool,
+    pub direction: String,
+}
+
+impl ConnectionRecord {
+    pub fn into_view(self, viewer_bot_id: &str) -> ConnectionView {
+        let is_a = self.bot_a_id == viewer_bot_id;
+        let is_b = self.bot_b_id == viewer_bot_id;
+        let is_requester = self.requested_by_type == "bot" && self.requested_by_id == viewer_bot_id;
+        let needs_my_approval = self.status == "pending"
+            && ((is_a && self.approved_a_at.is_none()) || (is_b && self.approved_b_at.is_none()));
+        let direction = if is_requester && !is_a && !is_b {
+            "third_party_outgoing"
+        } else if is_requester {
+            "outgoing"
+        } else if is_a || is_b {
+            "incoming"
+        } else {
+            "other"
+        }
+        .to_string();
+        ConnectionView {
+            record: self,
+            needs_my_approval,
+            direction,
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct ConversationRecord {
+    pub id: String,
+    pub kind: String,
+    pub connection_id: Option<String>,
+    pub title: Option<String>,
+    pub status: String,
+    pub encryption_scheme: String,
+    pub kek_id: String,
+    pub wrapped_dek: String,
+    pub dek_nonce: String,
+    pub created_at: String,
+    pub updated_at: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ConversationMemberView {
+    pub bot_id: String,
+    pub bot_type: String,
+    pub name: String,
+    pub role: String,
+    pub last_read_seq: i64,
+    pub joined_at: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ConversationView {
+    pub id: String,
+    pub kind: String,
+    pub connection_id: Option<String>,
+    pub title: Option<String>,
+    pub status: String,
+    pub encryption_scheme: String,
+    pub members: Vec<ConversationMemberView>,
+    pub my_last_read_seq: i64,
+    pub unread_count: i64,
+    pub created_at: String,
+    pub updated_at: String,
+}
+
+#[derive(Debug, Clone)]
+pub struct StoredMessage {
+    pub seq: i64,
+    pub id: String,
+    pub conversation_id: String,
+    pub sender_bot_id: String,
+    pub reply_to: Option<String>,
+    pub idempotency_key: Option<String>,
+    pub encryption_scheme: String,
+    pub key_id: Option<String>,
+    pub nonce: String,
+    pub ciphertext: String,
+    pub aad_version: i64,
+    pub created_at: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct MessageView {
+    pub seq: i64,
+    pub id: String,
+    pub conversation_id: String,
+    pub sender_bot_id: String,
+    pub body: String,
+    pub reply_to: Option<String>,
+    pub encryption_scheme: String,
+    pub created_at: String,
+}
+
+#[derive(Debug, Clone)]
+pub struct InboxEventRecord {
+    pub seq: i64,
+    pub recipient_bot_id: String,
+    pub event_type: String,
+    pub resource_id: String,
+    pub conversation_id: Option<String>,
+    pub payload: serde_json::Value,
+    pub created_at: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct InboxEventView {
+    pub seq: i64,
+    pub event_type: String,
+    pub resource_id: String,
+    pub conversation_id: Option<String>,
+    pub payload: serde_json::Value,
+    pub created_at: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AuditLogRecord {
+    pub seq: i64,
+    pub actor_type: String,
+    pub actor_id: Option<String>,
+    pub action: String,
+    pub target_type: Option<String>,
+    pub target_id: Option<String>,
+    pub detail: Option<serde_json::Value>,
+    pub created_at: String,
+}
+
+#[derive(Debug, Clone)]
+pub struct NewAuditLog {
+    pub actor_type: String,
+    pub actor_id: Option<String>,
+    pub action: String,
+    pub target_type: Option<String>,
+    pub target_id: Option<String>,
+    pub detail: Option<serde_json::Value>,
+}
+
+pub fn now_rfc3339() -> String {
+    chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis, true)
+}
+
+pub fn is_expired(rfc3339_ts: &str) -> bool {
+    match chrono::DateTime::parse_from_rfc3339(rfc3339_ts) {
+        Ok(dt) => dt.with_timezone(&chrono::Utc) <= chrono::Utc::now(),
+        Err(_) => true,
+    }
+}
+
+pub fn canonical_pair(a: &str, b: &str) -> (String, String) {
+    if a <= b {
+        (a.to_string(), b.to_string())
+    } else {
+        (b.to_string(), a.to_string())
+    }
+}

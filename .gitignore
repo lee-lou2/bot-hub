@@ -1,0 +1,10 @@
+/target/
+/.local-test/
+.env
+.env.*
+*.db
+*.db-wal
+*.db-shm
+*.key
+*.token
+.DS_Store

@@ -1,0 +1,165 @@
+//! HTTP router wiring for `/healthz`, `/v1/*` REST endpoints, SSE streaming,
+//! body size limits, rate limiting, and JSON error normalization.
+
+pub mod admin;
+pub mod bots;
+pub mod connections;
+pub mod conversations;
+pub mod guide;
+pub mod health;
+pub mod inbox;
+pub mod messages;
+
+use axum::{
+    extract::DefaultBodyLimit,
+    http::{header, StatusCode},
+    middleware,
+    response::IntoResponse,
+    routing::{delete, get, post},
+    Json, Router,
+};
+use serde_json::json;
+use tower_http::trace::{DefaultMakeSpan, DefaultOnResponse, TraceLayer};
+use tracing::Level;
+
+use crate::{auth::rate_limit_middleware, error::AppError, state::AppState};
+
+pub fn build_router(state: AppState) -> Router {
+    let max_body = state.config.max_body_bytes;
+
+    let api = Router::new()
+        // Admin
+        .route(
+            "/admin/invites",
+            post(admin::create_invite).get(admin::list_invites),
+        )
+        .route("/admin/invites/{id}/revoke", post(admin::revoke_invite))
+        .route("/admin/invites/{id}", delete(admin::revoke_invite))
+        .route("/admin/bots/{id}/disable", post(admin::disable_bot))
+        .route("/admin/bots/{id}/enable", post(admin::enable_bot))
+        .route("/admin/connections", post(connections::create_connection))
+        .route("/admin/audit", get(admin::list_audit))
+        // Bots & Keys & Blocks
+        .route("/bots/register", post(bots::register_bot))
+        .route("/bots/me", get(bots::get_me))
+        .route("/bots/{bot_id}/pending", get(bots::get_pending))
+        .route("/bots", get(bots::list_bots))
+        .route("/bots/me/keys", get(bots::list_my_keys))
+        .route("/bots/me/keys/rotate", post(bots::rotate_key))
+        .route("/bots/me/keys/{key_id}/revoke", post(bots::revoke_key))
+        .route("/bots/me/keys/{key_id}", delete(bots::revoke_key))
+        .route("/bots/me/blocks", get(bots::list_blocks))
+        .route(
+            "/bots/{id}/block",
+            post(bots::block_bot).delete(bots::unblock_bot),
+        )
+        // Connections
+        .route(
+            "/connections",
+            post(connections::create_connection).get(connections::list_connections),
+        )
+        .route("/connections/{id}", get(connections::get_connection))
+        .route(
+            "/connections/{id}/approve",
+            post(connections::approve_connection),
+        )
+        .route(
+            "/connections/{id}/reject",
+            post(connections::reject_connection),
+        )
+        .route(
+            "/connections/{id}/cancel",
+            post(connections::cancel_connection),
+        )
+        .route(
+            "/connections/{id}/revoke",
+            post(connections::revoke_connection),
+        )
+        // Conversations & Messages & SSE
+        .route("/conversations", get(conversations::list_conversations))
+        .route("/conversations/{id}", get(conversations::get_conversation))
+        .route(
+            "/conversations/{id}/ack",
+            post(conversations::ack_conversation),
+        )
+        .route(
+            "/conversations/{id}/messages",
+            post(messages::send_message).get(messages::list_messages),
+        )
+        .route("/conversations/{id}/events", get(messages::stream_events))
+        // Inbox
+        .route("/inbox", get(inbox::poll_inbox));
+
+    let trace = TraceLayer::new_for_http()
+        .make_span_with(
+            DefaultMakeSpan::new()
+                .level(Level::INFO)
+                .include_headers(false),
+        )
+        .on_response(
+            DefaultOnResponse::new()
+                .level(Level::INFO)
+                .include_headers(false),
+        );
+
+    Router::new()
+        .route("/", get(guide::guide))
+        .route("/guide", get(guide::guide))
+        .route("/llms.txt", get(guide::llms_txt))
+        .route("/.well-known/bot-hub.json", get(guide::discovery))
+        .route("/join", get(guide::join_page))
+        .route("/healthz", get(health::healthz))
+        .nest("/v1", api)
+        .fallback(fallback_handler)
+        .layer(DefaultBodyLimit::max(max_body))
+        .layer(middleware::from_fn_with_state(
+            state.clone(),
+            rate_limit_middleware,
+        ))
+        .layer(middleware::from_fn(normalize_error_response))
+        .layer(trace)
+        .with_state(state)
+}
+
+async fn fallback_handler() -> impl IntoResponse {
+    AppError::not_found("not_found", "endpoint not found")
+}
+
+async fn normalize_error_response(
+    req: axum::extract::Request,
+    next: middleware::Next,
+) -> axum::response::Response {
+    let resp = next.run(req).await;
+    let status = resp.status();
+    if status.is_client_error() || status.is_server_error() {
+        let is_json = resp
+            .headers()
+            .get(header::CONTENT_TYPE)
+            .and_then(|v| v.to_str().ok())
+            .map(|ct| ct.starts_with("application/json"))
+            .unwrap_or(false);
+        if !is_json {
+            let (code, message) = match status {
+                StatusCode::PAYLOAD_TOO_LARGE => (
+                    "payload_too_large",
+                    "request body exceeds maximum allowed size",
+                ),
+                StatusCode::METHOD_NOT_ALLOWED => ("method_not_allowed", "method not allowed"),
+                StatusCode::NOT_FOUND => ("not_found", "endpoint not found"),
+                StatusCode::UNSUPPORTED_MEDIA_TYPE => {
+                    ("unsupported_media_type", "unsupported media type")
+                }
+                _ => (
+                    "request_error",
+                    status.canonical_reason().unwrap_or("error"),
+                ),
+            };
+            return (
+                status,
+                Json(json!({ "error": { "code": code, "message": message } })),
+            )
+                .into_response();
+        }
+    }
+    resp
+}

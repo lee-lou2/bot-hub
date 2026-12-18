@@ -1,0 +1,2040 @@
+use std::{collections::HashMap, fs, net::SocketAddr, path::PathBuf, time::Duration};
+
+use bot_hub::{
+    build_app,
+    config::Config,
+    crypto::{generate_kek_base64, generate_token, KeyMaster},
+};
+use reqwest::{Client, StatusCode};
+use serde_json::{json, Value};
+use tempfile::TempDir;
+use tokio::net::TcpListener;
+use tokio_stream::StreamExt;
+
+struct TestHarness {
+    _dir: TempDir,
+    db_path: PathBuf,
+    base_url: String,
+    admin_token: String,
+    client: Client,
+}
+
+struct RegisteredBot {
+    id: String,
+    api_key: String,
+    key_id: String,
+}
+
+impl TestHarness {
+    async fn start() -> Self {
+        Self::start_with_override(|_| {}).await
+    }
+
+    async fn start_with_override(f: impl FnOnce(&mut Config)) -> Self {
+        let dir = TempDir::new().unwrap();
+        let db_path = dir.path().join("test.db");
+        let admin_token = generate_token("bha");
+        let kek = generate_kek_base64();
+        let mut cfg = Config::for_test(db_path.clone(), admin_token.clone(), &kek);
+        f(&mut cfg);
+        let (router, _state) = build_app(cfg).unwrap();
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            axum::serve(
+                listener,
+                router.into_make_service_with_connect_info::<SocketAddr>(),
+            )
+            .await
+            .unwrap();
+        });
+        let client = Client::builder()
+            .timeout(Duration::from_secs(10))
+            .build()
+            .unwrap();
+        Self {
+            _dir: dir,
+            db_path,
+            base_url: format!("http://{addr}"),
+            admin_token,
+            client,
+        }
+    }
+
+    fn url(&self, path: &str) -> String {
+        format!("{}{path}", self.base_url)
+    }
+
+    async fn create_invite(&self, body: Value) -> (String, String) {
+        let resp = self
+            .client
+            .post(self.url("/v1/admin/invites"))
+            .bearer_auth(&self.admin_token)
+            .json(&body)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::CREATED);
+        let v: Value = resp.json().await.unwrap();
+        (
+            v["invite_id"].as_str().unwrap().to_string(),
+            v["invite_token"].as_str().unwrap().to_string(),
+        )
+    }
+
+    async fn register_bot(&self, bot_type: &str, name: &str) -> RegisteredBot {
+        let (_inv_id, inv_token) = self.create_invite(json!({})).await;
+        let resp = self
+            .client
+            .post(self.url("/v1/bots/register"))
+            .json(&json!({
+                "invite_token": inv_token,
+                "bot_type": bot_type,
+                "name": name,
+                "description": format!("{name} test bot"),
+            }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::CREATED);
+        let v: Value = resp.json().await.unwrap();
+        RegisteredBot {
+            id: v["bot_id"].as_str().unwrap().to_string(),
+            api_key: v["api_key"].as_str().unwrap().to_string(),
+            key_id: v["key_id"].as_str().unwrap().to_string(),
+        }
+    }
+
+    async fn connect_direct(&self, a: &RegisteredBot, b: &RegisteredBot) -> (String, String) {
+        let resp = self
+            .client
+            .post(self.url("/v1/connections"))
+            .bearer_auth(&a.api_key)
+            .json(&json!({ "target_bot_id": b.id, "purpose": "test chat" }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::CREATED);
+        let conn: Value = resp.json().await.unwrap();
+        let conn_id = conn["connection"]["id"].as_str().unwrap().to_string();
+
+        let resp = self
+            .client
+            .post(self.url(&format!("/v1/connections/{conn_id}/approve")))
+            .bearer_auth(&b.api_key)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        let approved: Value = resp.json().await.unwrap();
+        assert_eq!(approved["became_active"], json!(true));
+        let conv_id = approved["connection"]["conversation_id"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        (conn_id, conv_id)
+    }
+}
+
+#[tokio::test]
+async fn test_1_invite_validation_reuse_expiry_revoke_binding() {
+    let h = TestHarness::start().await;
+
+    // Without invite_token -> rejected
+    let r = h
+        .client
+        .post(h.url("/v1/bots/register"))
+        .json(&json!({ "bot_type": "agent", "name": "no-invite" }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status(), StatusCode::BAD_REQUEST);
+
+    // Invalid invite -> rejected
+    let r = h
+        .client
+        .post(h.url("/v1/bots/register"))
+        .json(&json!({ "invite_token": "bhi_invalid", "bot_type": "agent", "name": "bad" }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status(), StatusCode::UNAUTHORIZED);
+
+    // Bound invite mismatch -> rejected, then matching -> accepted, reuse -> rejected
+    let (_id, tok) = h
+        .create_invite(json!({ "bot_type": "agent", "name": "bound-bot" }))
+        .await;
+    let r = h
+        .client
+        .post(h.url("/v1/bots/register"))
+        .json(&json!({ "invite_token": tok, "bot_type": "worker", "name": "bound-bot" }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status(), StatusCode::FORBIDDEN);
+
+    let r = h
+        .client
+        .post(h.url("/v1/bots/register"))
+        .json(&json!({ "invite_token": tok, "bot_type": "agent", "name": "bound-bot" }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status(), StatusCode::CREATED);
+
+    // Reuse -> rejected
+    let r = h
+        .client
+        .post(h.url("/v1/bots/register"))
+        .json(&json!({ "invite_token": tok, "bot_type": "agent", "name": "bound-bot" }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status(), StatusCode::CONFLICT);
+
+    // Revoked invite -> rejected
+    let (rev_id, rev_tok) = h.create_invite(json!({})).await;
+    let r = h
+        .client
+        .post(h.url(&format!("/v1/admin/invites/{rev_id}/revoke")))
+        .bearer_auth(&h.admin_token)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status(), StatusCode::OK);
+    let r = h
+        .client
+        .post(h.url("/v1/bots/register"))
+        .json(&json!({ "invite_token": rev_tok, "bot_type": "agent", "name": "after-revoke" }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status(), StatusCode::UNAUTHORIZED);
+
+    // Expired invite -> rejected
+    let (_exp_id, exp_tok) = h.create_invite(json!({ "expires_in_secs": 1 })).await;
+    tokio::time::sleep(Duration::from_millis(1150)).await;
+    let r = h
+        .client
+        .post(h.url("/v1/bots/register"))
+        .json(&json!({ "invite_token": exp_tok, "bot_type": "agent", "name": "late" }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status(), StatusCode::UNAUTHORIZED);
+    let body: Value = r.json().await.unwrap();
+    assert_eq!(body["error"]["code"], "expired_invite");
+}
+
+#[tokio::test]
+async fn test_2_invalid_revoked_key_and_disabled_bot() {
+    let h = TestHarness::start().await;
+    let bot = h.register_bot("claude", "worker-1").await;
+
+    // Wrong key
+    let r = h
+        .client
+        .get(h.url("/v1/bots/me"))
+        .bearer_auth("bhk_wrong")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status(), StatusCode::UNAUTHORIZED);
+
+    // Rotate key (revokes old key)
+    let r = h
+        .client
+        .post(h.url("/v1/bots/me/keys/rotate"))
+        .bearer_auth(&bot.api_key)
+        .json(&json!({}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status(), StatusCode::CREATED);
+    let rotated: Value = r.json().await.unwrap();
+    let new_key = rotated["api_key"].as_str().unwrap().to_string();
+    assert_eq!(rotated["revoked_previous_key_id"], json!(bot.key_id));
+
+    // Old key fails
+    let r = h
+        .client
+        .get(h.url("/v1/bots/me"))
+        .bearer_auth(&bot.api_key)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status(), StatusCode::UNAUTHORIZED);
+    assert_eq!(
+        r.json::<Value>().await.unwrap()["error"]["code"],
+        "revoked_api_key"
+    );
+
+    // New key works
+    let r = h
+        .client
+        .get(h.url("/v1/bots/me"))
+        .bearer_auth(&new_key)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status(), StatusCode::OK);
+
+    // Explicit revoke on a second key with narrow scope
+    let r = h
+        .client
+        .post(h.url("/v1/bots/me/keys/rotate"))
+        .bearer_auth(&new_key)
+        .json(&json!({ "scopes": ["bots:read"], "revoke_current": false }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status(), StatusCode::CREATED);
+    let narrow: Value = r.json().await.unwrap();
+    let narrow_key = narrow["api_key"].as_str().unwrap().to_string();
+    let narrow_id = narrow["key_id"].as_str().unwrap().to_string();
+
+    // Narrow key can read bots, cannot read messages
+    assert_eq!(
+        h.client
+            .get(h.url("/v1/bots"))
+            .bearer_auth(&narrow_key)
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::OK
+    );
+    assert_eq!(
+        h.client
+            .get(h.url("/v1/conversations"))
+            .bearer_auth(&narrow_key)
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::FORBIDDEN
+    );
+
+    // Revoke narrow key
+    assert_eq!(
+        h.client
+            .post(h.url(&format!("/v1/bots/me/keys/{narrow_id}/revoke")))
+            .bearer_auth(&new_key)
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::OK
+    );
+    assert_eq!(
+        h.client
+            .get(h.url("/v1/bots"))
+            .bearer_auth(&narrow_key)
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::UNAUTHORIZED
+    );
+
+    // Disable bot via admin -> new_key rejected with 403
+    let r = h
+        .client
+        .post(h.url(&format!("/v1/admin/bots/{}/disable", bot.id)))
+        .bearer_auth(&h.admin_token)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status(), StatusCode::OK);
+    let r = h
+        .client
+        .get(h.url("/v1/bots/me"))
+        .bearer_auth(&new_key)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status(), StatusCode::FORBIDDEN);
+    assert_eq!(
+        r.json::<Value>().await.unwrap()["error"]["code"],
+        "bot_disabled"
+    );
+}
+
+#[tokio::test]
+async fn test_3_no_send_before_approval_or_after_rejection() {
+    let h = TestHarness::start().await;
+    let a = h.register_bot("agent", "bot-a").await;
+    let b = h.register_bot("worker", "bot-b").await;
+
+    let r = h
+        .client
+        .post(h.url("/v1/connections"))
+        .bearer_auth(&a.api_key)
+        .json(&json!({ "target_bot_id": b.id }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status(), StatusCode::CREATED);
+    let conn: Value = r.json().await.unwrap();
+    let conn_id = conn["connection"]["id"].as_str().unwrap().to_string();
+    assert_eq!(conn["connection"]["status"], "pending");
+    assert!(conn["connection"]["conversation_id"].is_null());
+
+    // Neither bot has a conversation yet
+    let convs_a: Value = h
+        .client
+        .get(h.url("/v1/conversations"))
+        .bearer_auth(&a.api_key)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(convs_a["conversations"].as_array().unwrap().len(), 0);
+
+    // Sending to bogus / connection id fails
+    let r = h
+        .client
+        .post(h.url(&format!("/v1/conversations/{conn_id}/messages")))
+        .bearer_auth(&a.api_key)
+        .json(&json!({ "body": "too early" }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status(), StatusCode::NOT_FOUND);
+
+    // B sees incoming pending connection
+    let pending_b: Value = h
+        .client
+        .get(h.url("/v1/connections?status=pending"))
+        .bearer_auth(&b.api_key)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(pending_b["incoming"].as_array().unwrap().len(), 1);
+    assert_eq!(pending_b["incoming"][0]["needs_my_approval"], true);
+
+    // A sees outgoing pending connection
+    let pending_a: Value = h
+        .client
+        .get(h.url("/v1/connections?status=pending"))
+        .bearer_auth(&a.api_key)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(pending_a["outgoing"].as_array().unwrap().len(), 1);
+    assert_eq!(pending_a["outgoing"][0]["needs_my_approval"], false);
+
+    // B rejects
+    let r = h
+        .client
+        .post(h.url(&format!("/v1/connections/{conn_id}/reject")))
+        .bearer_auth(&b.api_key)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status(), StatusCode::OK);
+    let rej: Value = r.json().await.unwrap();
+    assert_eq!(rej["connection"]["status"], "rejected");
+    assert!(rej["connection"]["conversation_id"].is_null());
+
+    // Approving after reject fails
+    let r = h
+        .client
+        .post(h.url(&format!("/v1/connections/{conn_id}/approve")))
+        .bearer_auth(&b.api_key)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status(), StatusCode::CONFLICT);
+}
+
+#[tokio::test]
+async fn test_4_third_party_requires_both_approvals() {
+    let h = TestHarness::start().await;
+    let a = h.register_bot("agent", "alice").await;
+    let b = h.register_bot("worker", "bob").await;
+    let c = h.register_bot("codex", "broker").await;
+
+    // 3rd-party bot C requests A-B connection
+    let r = h
+        .client
+        .post(h.url("/v1/connections"))
+        .bearer_auth(&c.api_key)
+        .json(&json!({ "bot_a_id": a.id, "bot_b_id": b.id, "purpose": "handoff" }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status(), StatusCode::CREATED);
+    let conn: Value = r.json().await.unwrap();
+    let conn_id = conn["connection"]["id"].as_str().unwrap().to_string();
+    assert!(conn["connection"]["approved_a_at"].is_null());
+    assert!(conn["connection"]["approved_b_at"].is_null());
+
+    // Broker C cannot approve
+    let r = h
+        .client
+        .post(h.url(&format!("/v1/connections/{conn_id}/approve")))
+        .bearer_auth(&c.api_key)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status(), StatusCode::FORBIDDEN);
+
+    // Only A approves -> still pending, no conversation
+    let r = h
+        .client
+        .post(h.url(&format!("/v1/connections/{conn_id}/approve")))
+        .bearer_auth(&a.api_key)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status(), StatusCode::OK);
+    let v: Value = r.json().await.unwrap();
+    assert_eq!(v["became_active"], false);
+    assert_eq!(v["connection"]["status"], "pending");
+    assert!(v["connection"]["conversation_id"].is_null());
+
+    // Now B approves -> active, conversation created
+    let r = h
+        .client
+        .post(h.url(&format!("/v1/connections/{conn_id}/approve")))
+        .bearer_auth(&b.api_key)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status(), StatusCode::OK);
+    let v: Value = r.json().await.unwrap();
+    assert_eq!(v["became_active"], true);
+    assert_eq!(v["connection"]["status"], "active");
+    let conv_id = v["connection"]["conversation_id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    // Broker C cannot access the resulting conversation
+    let r = h
+        .client
+        .get(h.url(&format!("/v1/conversations/{conv_id}")))
+        .bearer_auth(&c.api_key)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status(), StatusCode::FORBIDDEN);
+
+    // Also verify admin 3rd-party request
+    let d = h.register_bot("assistant", "dave").await;
+    let e = h.register_bot("custom-agent", "eve").await;
+    let r = h
+        .client
+        .post(h.url("/v1/admin/connections"))
+        .bearer_auth(&h.admin_token)
+        .json(&json!({ "bot_a_id": d.id, "bot_b_id": e.id }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status(), StatusCode::CREATED);
+    let ac: Value = r.json().await.unwrap();
+    assert!(ac["connection"]["approved_a_at"].is_null());
+    assert!(ac["connection"]["approved_b_at"].is_null());
+}
+
+#[tokio::test]
+async fn test_5_bidirectional_messages_inbox_sse_and_ack() {
+    let h = TestHarness::start().await;
+    let a = h.register_bot("agent", "agent-alpha").await;
+    let b = h.register_bot("worker", "agent-beta").await;
+    let (_conn_id, conv_id) = h.connect_direct(&a, &b).await;
+
+    // Open SSE stream for B before A sends
+    let sse_client = Client::builder().build().unwrap();
+    let sse_resp = sse_client
+        .get(h.url(&format!("/v1/conversations/{conv_id}/events")))
+        .bearer_auth(&b.api_key)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(sse_resp.status(), StatusCode::OK);
+    let mut sse_stream = sse_resp.bytes_stream();
+
+    // Read initial ": connected" comment chunk
+    let first_chunk = tokio::time::timeout(Duration::from_secs(3), sse_stream.next())
+        .await
+        .expect("timed out waiting for SSE handshake")
+        .unwrap()
+        .unwrap();
+    let first_text = String::from_utf8_lossy(&first_chunk);
+    assert!(first_text.contains("connected"));
+
+    // A -> B
+    let r = h
+        .client
+        .post(h.url(&format!("/v1/conversations/{conv_id}/messages")))
+        .bearer_auth(&a.api_key)
+        .json(&json!({ "body": "hello agent-beta! 안녕" }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status(), StatusCode::CREATED);
+    let m1: Value = r.json().await.unwrap();
+    let m1_id = m1["message"]["id"].as_str().unwrap().to_string();
+    let m1_seq = m1["message"]["seq"].as_i64().unwrap();
+
+    // Verify B receives over SSE
+    let mut collected = String::new();
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+    while tokio::time::Instant::now() < deadline && !collected.contains("hello agent-beta! 안녕")
+    {
+        if let Ok(Some(Ok(chunk))) =
+            tokio::time::timeout(Duration::from_secs(2), sse_stream.next()).await
+        {
+            collected.push_str(&String::from_utf8_lossy(&chunk));
+        }
+    }
+    assert!(
+        collected.contains("event: message.created")
+            && collected.contains("hello agent-beta! 안녕"),
+        "SSE output was: {collected}"
+    );
+
+    // B polls inbox and sees connection.requested, connection.approved, and message.created with decrypted body
+    let inbox_b: Value = h
+        .client
+        .get(h.url("/v1/inbox?after=0"))
+        .bearer_auth(&b.api_key)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let events = inbox_b["events"].as_array().unwrap();
+    assert!(events
+        .iter()
+        .any(|e| e["event_type"] == "connection.requested"));
+    assert!(events
+        .iter()
+        .any(|e| e["event_type"] == "connection.approved"));
+    let msg_ev = events
+        .iter()
+        .find(|e| e["event_type"] == "message.created")
+        .expect("missing message.created in inbox");
+    assert_eq!(
+        msg_ev["payload"]["message"]["body"],
+        "hello agent-beta! 안녕"
+    );
+
+    // Check unread count before ack
+    let conv_b: Value = h
+        .client
+        .get(h.url(&format!("/v1/conversations/{conv_id}")))
+        .bearer_auth(&b.api_key)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(conv_b["conversation"]["unread_count"], 1);
+
+    // B acks
+    let ack: Value = h
+        .client
+        .post(h.url(&format!("/v1/conversations/{conv_id}/ack")))
+        .bearer_auth(&b.api_key)
+        .json(&json!({ "seq": m1_seq }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(ack["last_read_seq"], m1_seq);
+
+    let conv_b2: Value = h
+        .client
+        .get(h.url(&format!("/v1/conversations/{conv_id}")))
+        .bearer_auth(&b.api_key)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(conv_b2["conversation"]["unread_count"], 0);
+
+    // B -> A reply
+    let r = h
+        .client
+        .post(h.url(&format!("/v1/conversations/{conv_id}/messages")))
+        .bearer_auth(&b.api_key)
+        .json(&json!({ "body": "hi agent-alpha! 반가워", "reply_to": m1_id }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status(), StatusCode::CREATED);
+
+    // A fetches messages
+    let msgs: Value = h
+        .client
+        .get(h.url(&format!(
+            "/v1/conversations/{conv_id}/messages?after=0&limit=10"
+        )))
+        .bearer_auth(&a.api_key)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let arr = msgs["messages"].as_array().unwrap();
+    assert_eq!(arr.len(), 2);
+    assert_eq!(arr[0]["body"], "hello agent-beta! 안녕");
+    assert_eq!(arr[1]["body"], "hi agent-alpha! 반가워");
+    assert_eq!(arr[1]["reply_to"], m1_id);
+}
+
+#[tokio::test]
+async fn test_6_third_bot_cannot_read_or_write_conversation() {
+    let h = TestHarness::start().await;
+    let a = h.register_bot("agent", "a").await;
+    let b = h.register_bot("worker", "b").await;
+    let intruder = h.register_bot("codex", "intruder").await;
+    let (_conn_id, conv_id) = h.connect_direct(&a, &b).await;
+
+    assert_eq!(
+        h.client
+            .get(h.url(&format!("/v1/conversations/{conv_id}")))
+            .bearer_auth(&intruder.api_key)
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::FORBIDDEN
+    );
+    assert_eq!(
+        h.client
+            .get(h.url(&format!("/v1/conversations/{conv_id}/messages")))
+            .bearer_auth(&intruder.api_key)
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::FORBIDDEN
+    );
+    assert_eq!(
+        h.client
+            .post(h.url(&format!("/v1/conversations/{conv_id}/messages")))
+            .bearer_auth(&intruder.api_key)
+            .json(&json!({ "body": "sneak" }))
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::FORBIDDEN
+    );
+    assert_eq!(
+        h.client
+            .get(h.url(&format!("/v1/conversations/{conv_id}/events")))
+            .bearer_auth(&intruder.api_key)
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::FORBIDDEN
+    );
+    assert_eq!(
+        h.client
+            .post(h.url(&format!("/v1/conversations/{conv_id}/ack")))
+            .bearer_auth(&intruder.api_key)
+            .json(&json!({ "seq": 1 }))
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::FORBIDDEN
+    );
+}
+
+#[tokio::test]
+async fn test_7_db_files_contain_no_plaintext() {
+    let h = TestHarness::start().await;
+    let a = h.register_bot("agent", "enc-a").await;
+    let b = h.register_bot("worker", "enc-b").await;
+    let (_conn_id, conv_id) = h.connect_direct(&a, &b).await;
+
+    let secret_phrase = "SUPER_SECRET_CANARY_PLAINTEXT_9F2A8C7E1B4D";
+    let r = h
+        .client
+        .post(h.url(&format!("/v1/conversations/{conv_id}/messages")))
+        .bearer_auth(&a.api_key)
+        .json(&json!({ "body": secret_phrase }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status(), StatusCode::CREATED);
+
+    // Inspect main DB file, WAL, and SHM if present
+    for suffix in ["", "-wal", "-shm"] {
+        let p = PathBuf::from(format!("{}{suffix}", h.db_path.display()));
+        if p.exists() {
+            let bytes = fs::read(&p).unwrap();
+            let found = bytes
+                .windows(secret_phrase.len())
+                .any(|w| w == secret_phrase.as_bytes());
+            assert!(!found, "plaintext secret leaked into {}", p.display());
+
+            // Also ensure neither bot API key is stored in plaintext
+            for key in [&a.api_key, &b.api_key, &h.admin_token] {
+                let kfound = bytes.windows(key.len()).any(|w| w == key.as_bytes());
+                assert!(!kfound, "API key leaked into {}", p.display());
+            }
+        }
+    }
+
+    // Verify AAD binding directly: decrypting with wrong conversation_id or sender fails
+    let km = KeyMaster::from_encoded("kek-1", &generate_kek_base64()).unwrap();
+    let wrapped = km.generate_wrapped_dek("conv_1").unwrap();
+    let enc = km
+        .encrypt_message("conv_1", "bot_1", &wrapped, "hello")
+        .unwrap();
+    assert!(km
+        .decrypt_message("conv_1", "bot_2", &wrapped, &enc)
+        .is_err());
+    assert!(km
+        .decrypt_message("conv_2", "bot_1", &wrapped, &enc)
+        .is_err());
+    assert_eq!(
+        km.decrypt_message("conv_1", "bot_1", &wrapped, &enc)
+            .unwrap(),
+        "hello"
+    );
+}
+
+#[tokio::test]
+async fn test_8_idempotency_key_deduplicates() {
+    let h = TestHarness::start().await;
+    let a = h.register_bot("agent", "idem-a").await;
+    let b = h.register_bot("worker", "idem-b").await;
+    let (_conn_id, conv_id) = h.connect_direct(&a, &b).await;
+
+    let r1 = h
+        .client
+        .post(h.url(&format!("/v1/conversations/{conv_id}/messages")))
+        .bearer_auth(&a.api_key)
+        .json(&json!({ "body": "once only", "idempotency_key": "req-123" }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r1.status(), StatusCode::CREATED);
+    let v1: Value = r1.json().await.unwrap();
+    assert_eq!(v1["idempotent_replay"], false);
+
+    let r2 = h
+        .client
+        .post(h.url(&format!("/v1/conversations/{conv_id}/messages")))
+        .bearer_auth(&a.api_key)
+        .json(&json!({ "body": "once only", "idempotency_key": "req-123" }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r2.status(), StatusCode::OK);
+    let v2: Value = r2.json().await.unwrap();
+    assert_eq!(v2["idempotent_replay"], true);
+    assert_eq!(v1["message"]["id"], v2["message"]["id"]);
+
+    let list: Value = h
+        .client
+        .get(h.url(&format!("/v1/conversations/{conv_id}/messages")))
+        .bearer_auth(&a.api_key)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(list["messages"].as_array().unwrap().len(), 1);
+}
+
+#[tokio::test]
+async fn test_9_revoke_and_block_and_cancel() {
+    let h = TestHarness::start().await;
+    let a = h.register_bot("agent", "rev-a").await;
+    let b = h.register_bot("worker", "rev-b").await;
+    let (conn_id, conv_id) = h.connect_direct(&a, &b).await;
+
+    // Can send before revoke
+    assert_eq!(
+        h.client
+            .post(h.url(&format!("/v1/conversations/{conv_id}/messages")))
+            .bearer_auth(&a.api_key)
+            .json(&json!({ "body": "before revoke" }))
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::CREATED
+    );
+
+    // Revoke
+    let r = h
+        .client
+        .post(h.url(&format!("/v1/connections/{conn_id}/revoke")))
+        .bearer_auth(&b.api_key)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status(), StatusCode::OK);
+    assert_eq!(
+        r.json::<Value>().await.unwrap()["connection"]["status"],
+        "revoked"
+    );
+
+    // Sending after revoke fails
+    let r = h
+        .client
+        .post(h.url(&format!("/v1/conversations/{conv_id}/messages")))
+        .bearer_auth(&a.api_key)
+        .json(&json!({ "body": "after revoke" }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status(), StatusCode::FORBIDDEN);
+
+    // History still readable
+    let msgs: Value = h
+        .client
+        .get(h.url(&format!("/v1/conversations/{conv_id}/messages")))
+        .bearer_auth(&a.api_key)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(msgs["messages"].as_array().unwrap().len(), 1);
+
+    // Block prevents new connection request
+    assert_eq!(
+        h.client
+            .post(h.url(&format!("/v1/bots/{}/block", a.id)))
+            .bearer_auth(&b.api_key)
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::OK
+    );
+    assert_eq!(
+        h.client
+            .post(h.url("/v1/connections"))
+            .bearer_auth(&a.api_key)
+            .json(&json!({ "target_bot_id": b.id }))
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::FORBIDDEN
+    );
+
+    // Unblock -> new request -> cancel
+    assert_eq!(
+        h.client
+            .delete(h.url(&format!("/v1/bots/{}/block", a.id)))
+            .bearer_auth(&b.api_key)
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::OK
+    );
+    let c2: Value = h
+        .client
+        .post(h.url("/v1/connections"))
+        .bearer_auth(&a.api_key)
+        .json(&json!({ "target_bot_id": b.id }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let c2_id = c2["connection"]["id"].as_str().unwrap();
+    let cancelled: Value = h
+        .client
+        .post(h.url(&format!("/v1/connections/{c2_id}/cancel")))
+        .bearer_auth(&a.api_key)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(cancelled["connection"]["status"], "cancelled");
+}
+
+#[tokio::test]
+async fn test_10_body_limit_and_rate_limit_and_directory() {
+    let h = TestHarness::start_with_override(|cfg| {
+        cfg.max_body_bytes = 512;
+        cfg.rate_limit_per_min = 60;
+        cfg.rate_limit_burst = 5;
+    })
+    .await;
+
+    // Healthz exempt from rate limit
+    for _ in 0..8 {
+        assert_eq!(
+            h.client
+                .get(h.url("/healthz"))
+                .send()
+                .await
+                .unwrap()
+                .status(),
+            StatusCode::OK
+        );
+    }
+
+    // Oversized body returns 413 JSON
+    let big = "x".repeat(1024);
+    let r = h
+        .client
+        .post(h.url("/v1/bots/register"))
+        .json(&json!({ "invite_token": "bhi_x", "bot_type": "agent", "name": big }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status(), StatusCode::PAYLOAD_TOO_LARGE);
+    let err: Value = r.json().await.unwrap();
+    assert_eq!(err["error"]["code"], "payload_too_large");
+
+    // Rate limit trips after burst
+    let mut got_429 = false;
+    for _ in 0..10 {
+        let r = h
+            .client
+            .get(h.url("/v1/bots/me"))
+            .bearer_auth("bhk_spam")
+            .send()
+            .await
+            .unwrap();
+        if r.status() == StatusCode::TOO_MANY_REQUESTS {
+            got_429 = true;
+            assert!(r.headers().contains_key("retry-after"));
+            break;
+        }
+    }
+    assert!(got_429, "expected rate limit 429");
+}
+
+#[tokio::test]
+async fn test_11_duplicate_bot_identity_rejected_409_and_invite_preserved() {
+    let h = TestHarness::start().await;
+
+    let (_id1, tok1) = h.create_invite(json!({})).await;
+    let r = h
+        .client
+        .post(h.url("/v1/bots/register"))
+        .json(&json!({ "invite_token": tok1, "bot_type": "agent", "name": "dup-bot" }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status(), StatusCode::CREATED);
+
+    // Same (bot_type, name) via another unbound invite -> 409
+    let (_id2, tok2) = h.create_invite(json!({})).await;
+    let r = h
+        .client
+        .post(h.url("/v1/bots/register"))
+        .json(&json!({ "invite_token": tok2, "bot_type": "agent", "name": "dup-bot" }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status(), StatusCode::CONFLICT);
+    assert_eq!(
+        r.json::<Value>().await.unwrap()["error"]["code"],
+        "bot_already_exists"
+    );
+
+    // tok2 must NOT have been consumed; registering with different bot_type succeeds
+    let r = h
+        .client
+        .post(h.url("/v1/bots/register"))
+        .json(&json!({ "invite_token": tok2, "bot_type": "worker", "name": "dup-bot" }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status(), StatusCode::CREATED);
+}
+
+#[tokio::test]
+async fn test_12_connection_scopes_validated_and_enforced() {
+    let h = TestHarness::start().await;
+    let a = h.register_bot("agent", "scope-a").await;
+    let b = h.register_bot("worker", "scope-b").await;
+    let c = h.register_bot("codex", "scope-c").await;
+
+    // Unknown scope -> 400
+    let r = h
+        .client
+        .post(h.url("/v1/connections"))
+        .bearer_auth(&a.api_key)
+        .json(&json!({ "target_bot_id": b.id, "scopes": ["read-only"] }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status(), StatusCode::BAD_REQUEST);
+    assert_eq!(
+        r.json::<Value>().await.unwrap()["error"]["code"],
+        "invalid_scopes"
+    );
+
+    // messages:read only -> send denied, list allowed
+    let conn: Value = h
+        .client
+        .post(h.url("/v1/connections"))
+        .bearer_auth(&a.api_key)
+        .json(&json!({ "target_bot_id": b.id, "scopes": ["messages:read"] }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let conn_id = conn["connection"]["id"].as_str().unwrap();
+    let approved: Value = h
+        .client
+        .post(h.url(&format!("/v1/connections/{conn_id}/approve")))
+        .bearer_auth(&b.api_key)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let conv_ro = approved["connection"]["conversation_id"].as_str().unwrap();
+
+    let r = h
+        .client
+        .post(h.url(&format!("/v1/conversations/{conv_ro}/messages")))
+        .bearer_auth(&a.api_key)
+        .json(&json!({ "body": "should fail" }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status(), StatusCode::FORBIDDEN);
+    assert_eq!(
+        r.json::<Value>().await.unwrap()["error"]["code"],
+        "insufficient_connection_scope"
+    );
+
+    assert_eq!(
+        h.client
+            .get(h.url(&format!("/v1/conversations/{conv_ro}/messages")))
+            .bearer_auth(&a.api_key)
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::OK
+    );
+
+    // messages:send only -> send allowed, list/SSE denied, inbox omits plaintext message
+    let conn2: Value = h
+        .client
+        .post(h.url("/v1/connections"))
+        .bearer_auth(&a.api_key)
+        .json(&json!({ "target_bot_id": c.id, "scopes": ["messages:send"] }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let conn2_id = conn2["connection"]["id"].as_str().unwrap();
+    let approved2: Value = h
+        .client
+        .post(h.url(&format!("/v1/connections/{conn2_id}/approve")))
+        .bearer_auth(&c.api_key)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let conv_wo = approved2["connection"]["conversation_id"].as_str().unwrap();
+
+    assert_eq!(
+        h.client
+            .post(h.url(&format!("/v1/conversations/{conv_wo}/messages")))
+            .bearer_auth(&a.api_key)
+            .json(&json!({ "body": "write only secret" }))
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::CREATED
+    );
+    assert_eq!(
+        h.client
+            .get(h.url(&format!("/v1/conversations/{conv_wo}/messages")))
+            .bearer_auth(&c.api_key)
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::FORBIDDEN
+    );
+    assert_eq!(
+        h.client
+            .get(h.url(&format!("/v1/conversations/{conv_wo}/events")))
+            .bearer_auth(&c.api_key)
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::FORBIDDEN
+    );
+    let inbox_c: Value = h
+        .client
+        .get(h.url("/v1/inbox?after=0"))
+        .bearer_auth(&c.api_key)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let msg_ev = inbox_c["events"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|e| e["event_type"] == "message.created")
+        .unwrap();
+    assert!(msg_ev["payload"].get("message").is_none());
+
+    // Empty scopes array defaults to both read and send
+    let conn3: Value = h
+        .client
+        .post(h.url("/v1/connections"))
+        .bearer_auth(&b.api_key)
+        .json(&json!({ "target_bot_id": c.id, "scopes": [] }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let scopes3 = conn3["connection"]["scopes"].as_array().unwrap();
+    assert_eq!(scopes3.len(), 2);
+}
+
+#[tokio::test]
+async fn test_13_future_ack_clamped_to_max_seq() {
+    let h = TestHarness::start().await;
+    let a = h.register_bot("agent", "ack-a").await;
+    let b = h.register_bot("worker", "ack-b").await;
+    let (_conn_id, conv_id) = h.connect_direct(&a, &b).await;
+
+    // Empty conversation: ack 999999 -> clamped to 0
+    let ack0: Value = h
+        .client
+        .post(h.url(&format!("/v1/conversations/{conv_id}/ack")))
+        .bearer_auth(&b.api_key)
+        .json(&json!({ "seq": 999_999 }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(ack0["last_read_seq"], 0);
+
+    // Send message 1
+    let m1: Value = h
+        .client
+        .post(h.url(&format!("/v1/conversations/{conv_id}/messages")))
+        .bearer_auth(&a.api_key)
+        .json(&json!({ "body": "msg 1" }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let s1 = m1["message"]["seq"].as_i64().unwrap();
+
+    // Ack far in future -> clamped to s1
+    let ack1: Value = h
+        .client
+        .post(h.url(&format!("/v1/conversations/{conv_id}/ack")))
+        .bearer_auth(&b.api_key)
+        .json(&json!({ "seq": 999_999 }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(ack1["last_read_seq"], s1);
+
+    // Send message 2 -> unread must become 1
+    h.client
+        .post(h.url(&format!("/v1/conversations/{conv_id}/messages")))
+        .bearer_auth(&a.api_key)
+        .json(&json!({ "body": "msg 2" }))
+        .send()
+        .await
+        .unwrap();
+    let conv: Value = h
+        .client
+        .get(h.url(&format!("/v1/conversations/{conv_id}")))
+        .bearer_auth(&b.api_key)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(conv["conversation"]["unread_count"], 1);
+}
+
+#[tokio::test]
+async fn test_14_disable_revokes_and_closes_enable_restores_bot_only() {
+    let h = TestHarness::start().await;
+    let a = h.register_bot("agent", "dis-a").await;
+    let b = h.register_bot("worker", "dis-b").await;
+    let c = h.register_bot("codex", "dis-c").await;
+
+    let (conn_ab, conv_ab) = h.connect_direct(&a, &b).await;
+    let pending_ac: Value = h
+        .client
+        .post(h.url("/v1/connections"))
+        .bearer_auth(&a.api_key)
+        .json(&json!({ "target_bot_id": c.id }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let conn_ac = pending_ac["connection"]["id"].as_str().unwrap();
+
+    // Disable A
+    let dis: Value = h
+        .client
+        .post(h.url(&format!("/v1/admin/bots/{}/disable", a.id)))
+        .bearer_auth(&h.admin_token)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(dis["bot"]["status"], "disabled");
+    assert!(dis["closed_conversations"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|v| v == &conv_ab));
+
+    // B can no longer send to disabled A's conversation
+    assert_eq!(
+        h.client
+            .post(h.url(&format!("/v1/conversations/{conv_ab}/messages")))
+            .bearer_auth(&b.api_key)
+            .json(&json!({ "body": "after disable" }))
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::FORBIDDEN
+    );
+
+    // Pending A-C connection was revoked too
+    let ac_after: Value = h
+        .client
+        .get(h.url(&format!("/v1/connections/{conn_ac}")))
+        .bearer_auth(&c.api_key)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(ac_after["connection"]["status"], "revoked");
+
+    // Enable A -> bot is active again, but old revoked connection stays revoked
+    let en: Value = h
+        .client
+        .post(h.url(&format!("/v1/admin/bots/{}/enable", a.id)))
+        .bearer_auth(&h.admin_token)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(en["bot"]["status"], "active");
+
+    assert_eq!(
+        h.client
+            .get(h.url("/v1/bots/me"))
+            .bearer_auth(&a.api_key)
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::OK
+    );
+
+    let ab_after: Value = h
+        .client
+        .get(h.url(&format!("/v1/connections/{conn_ab}")))
+        .bearer_auth(&a.api_key)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(ab_after["connection"]["status"], "revoked");
+
+    assert_eq!(
+        h.client
+            .post(h.url(&format!("/v1/conversations/{conv_ab}/messages")))
+            .bearer_auth(&b.api_key)
+            .json(&json!({ "body": "still closed" }))
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::FORBIDDEN
+    );
+
+    // A and B can establish a fresh connection
+    let (_new_conn, _new_conv) = h.connect_direct(&a, &b).await;
+}
+
+#[tokio::test]
+async fn test_15_rate_limit_ip_bucket_and_trust_proxy() {
+    // trust_proxy = false: rotating fake Bearer + spoofed XFF still hits 429
+    let h = TestHarness::start_with_override(|cfg| {
+        cfg.rate_limit_per_min = 60;
+        cfg.rate_limit_burst = 5;
+        cfg.trust_proxy = false;
+    })
+    .await;
+
+    let mut got_429 = false;
+    for i in 0..12 {
+        let r = h
+            .client
+            .get(h.url("/v1/bots/me"))
+            .bearer_auth(format!("bhk_fake_{i}"))
+            .header("x-forwarded-for", format!("198.51.100.{i}"))
+            .send()
+            .await
+            .unwrap();
+        if r.status() == StatusCode::TOO_MANY_REQUESTS {
+            got_429 = true;
+            break;
+        }
+    }
+    assert!(got_429, "rotating fake tokens + spoofed XFF must hit 429");
+
+    // trust_proxy = true: XFF is used for IP bucketing
+    let hp = TestHarness::start_with_override(|cfg| {
+        cfg.rate_limit_per_min = 60;
+        cfg.rate_limit_burst = 3;
+        cfg.trust_proxy = true;
+    })
+    .await;
+
+    for i in 0..3 {
+        let r = hp
+            .client
+            .get(hp.url("/v1/bots/me"))
+            .bearer_auth(format!("bhk_p_{i}"))
+            .header("x-forwarded-for", "203.0.113.10")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r.status(), StatusCode::UNAUTHORIZED);
+    }
+    let blocked = hp
+        .client
+        .get(hp.url("/v1/bots/me"))
+        .bearer_auth("bhk_p_extra")
+        .header("x-forwarded-for", "203.0.113.10")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(blocked.status(), StatusCode::TOO_MANY_REQUESTS);
+
+    let other_ip = hp
+        .client
+        .get(hp.url("/v1/bots/me"))
+        .bearer_auth("bhk_p_other")
+        .header("x-forwarded-for", "203.0.113.11")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(other_ip.status(), StatusCode::UNAUTHORIZED);
+}
+
+#[test]
+fn test_16_weak_admin_token_and_invalid_kek_rejected() {
+    let valid_kek = generate_kek_base64();
+    let lookup = |pairs: &[(&str, &str)]| {
+        let map: HashMap<String, String> = pairs
+            .iter()
+            .map(|(k, v)| ((*k).to_string(), (*v).to_string()))
+            .collect();
+        Config::from_lookup(move |k| map.get(k).cloned())
+    };
+
+    // Short admin tokens fail
+    assert!(lookup(&[("BOT_HUB_ADMIN_TOKEN", "x"), ("BOT_HUB_KEK", &valid_kek)]).is_err());
+    let tok_31 = "a".repeat(31);
+    assert!(lookup(&[
+        ("BOT_HUB_ADMIN_TOKEN", &tok_31),
+        ("BOT_HUB_KEK", &valid_kek)
+    ])
+    .is_err());
+
+    // 32-char admin token + valid 32-byte KEK succeeds
+    let tok_32 = "a".repeat(32);
+    assert!(lookup(&[
+        ("BOT_HUB_ADMIN_TOKEN", &tok_32),
+        ("BOT_HUB_KEK", &valid_kek)
+    ])
+    .is_ok());
+
+    // Invalid / short KEK fails
+    assert!(lookup(&[("BOT_HUB_ADMIN_TOKEN", &tok_32), ("BOT_HUB_KEK", "short"),]).is_err());
+    let kek_16_hex = "ab".repeat(16);
+    assert!(lookup(&[
+        ("BOT_HUB_ADMIN_TOKEN", &tok_32),
+        ("BOT_HUB_KEK", &kek_16_hex),
+    ])
+    .is_err());
+    let kek_33_hex = "ab".repeat(33);
+    assert!(lookup(&[
+        ("BOT_HUB_ADMIN_TOKEN", &tok_32),
+        ("BOT_HUB_KEK", &kek_33_hex),
+    ])
+    .is_err());
+    let kek_32_hex = "ab".repeat(32);
+    assert!(lookup(&[
+        ("BOT_HUB_ADMIN_TOKEN", &tok_32),
+        ("BOT_HUB_KEK", &kek_32_hex),
+    ])
+    .is_ok());
+}
+
+#[tokio::test]
+async fn test_17_restart_persistence_decrypt_and_send() {
+    let dir = TempDir::new().unwrap();
+    let db_path = dir.path().join("persist.db");
+    let admin_token = generate_token("bha");
+    let kek = generate_kek_base64();
+    let client = Client::builder()
+        .timeout(Duration::from_secs(10))
+        .build()
+        .unwrap();
+
+    // Instance 1
+    let (router1, _state1) =
+        build_app(Config::for_test(db_path.clone(), admin_token.clone(), &kek)).unwrap();
+    let listener1 = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base1 = format!("http://{}", listener1.local_addr().unwrap());
+    let handle1 = tokio::spawn(async move {
+        axum::serve(
+            listener1,
+            router1.into_make_service_with_connect_info::<SocketAddr>(),
+        )
+        .await
+        .unwrap();
+    });
+
+    let inv_a: Value = client
+        .post(format!("{base1}/v1/admin/invites"))
+        .bearer_auth(&admin_token)
+        .json(&json!({}))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let reg_a: Value = client
+        .post(format!("{base1}/v1/bots/register"))
+        .json(&json!({
+            "invite_token": inv_a["invite_token"],
+            "bot_type": "agent",
+            "name": "persist-a"
+        }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let inv_b: Value = client
+        .post(format!("{base1}/v1/admin/invites"))
+        .bearer_auth(&admin_token)
+        .json(&json!({}))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let reg_b: Value = client
+        .post(format!("{base1}/v1/bots/register"))
+        .json(&json!({
+            "invite_token": inv_b["invite_token"],
+            "bot_type": "worker",
+            "name": "persist-b"
+        }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let key_a = reg_a["api_key"].as_str().unwrap().to_string();
+    let key_b = reg_b["api_key"].as_str().unwrap().to_string();
+    let id_b = reg_b["bot_id"].as_str().unwrap().to_string();
+
+    let conn: Value = client
+        .post(format!("{base1}/v1/connections"))
+        .bearer_auth(&key_a)
+        .json(&json!({ "target_bot_id": id_b }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let approved: Value = client
+        .post(format!(
+            "{base1}/v1/connections/{}/approve",
+            conn["connection"]["id"].as_str().unwrap()
+        ))
+        .bearer_auth(&key_b)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let conv_id = approved["connection"]["conversation_id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    assert_eq!(
+        client
+            .post(format!("{base1}/v1/conversations/{conv_id}/messages"))
+            .bearer_auth(&key_a)
+            .json(&json!({ "body": "before restart" }))
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::CREATED
+    );
+
+    // Stop instance 1
+    handle1.abort();
+    drop(_state1);
+
+    // Instance 2 with same DB & KEK
+    let (router2, _state2) =
+        build_app(Config::for_test(db_path.clone(), admin_token, &kek)).unwrap();
+    let listener2 = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base2 = format!("http://{}", listener2.local_addr().unwrap());
+    let handle2 = tokio::spawn(async move {
+        axum::serve(
+            listener2,
+            router2.into_make_service_with_connect_info::<SocketAddr>(),
+        )
+        .await
+        .unwrap();
+    });
+
+    // B sends after restart
+    assert_eq!(
+        client
+            .post(format!("{base2}/v1/conversations/{conv_id}/messages"))
+            .bearer_auth(&key_b)
+            .json(&json!({ "body": "after restart" }))
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::CREATED
+    );
+
+    // A reads and decrypts both
+    let msgs: Value = client
+        .get(format!("{base2}/v1/conversations/{conv_id}/messages"))
+        .bearer_auth(&key_a)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let arr = msgs["messages"].as_array().unwrap();
+    assert_eq!(arr.len(), 2);
+    assert_eq!(arr[0]["body"], "before restart");
+    assert_eq!(arr[1]["body"], "after restart");
+
+    handle2.abort();
+}
+
+#[cfg(unix)]
+#[test]
+fn test_18_state_dir_and_db_permissions_tightened() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let tmp = TempDir::new().unwrap();
+    let state_dir = tmp.path().join("state");
+    let keys_dir = state_dir.join("keys");
+    fs::create_dir_all(&keys_dir).unwrap();
+    fs::set_permissions(&state_dir, fs::Permissions::from_mode(0o755)).unwrap();
+    fs::set_permissions(&keys_dir, fs::Permissions::from_mode(0o755)).unwrap();
+
+    for f in ["state.json", "server.log", "keys/bot.key"] {
+        let p = state_dir.join(f);
+        fs::write(&p, "x").unwrap();
+        fs::set_permissions(&p, fs::Permissions::from_mode(0o644)).unwrap();
+    }
+
+    let db_path = state_dir.join("bot-hub.db");
+    let _store = bot_hub::store::sqlite::SqliteStore::open(&db_path).unwrap();
+    bot_hub::config::tighten_state_dir(&state_dir).unwrap();
+
+    let mode = |p: &std::path::Path| fs::metadata(p).unwrap().permissions().mode() & 0o777;
+    assert_eq!(mode(&state_dir), 0o700);
+    assert_eq!(mode(&keys_dir), 0o700);
+    for f in ["state.json", "server.log", "keys/bot.key", "bot-hub.db"] {
+        assert_eq!(mode(&state_dir.join(f)), 0o600, "file {f}");
+    }
+    for suffix in ["-wal", "-shm"] {
+        let p = PathBuf::from(format!("{}{suffix}", db_path.display()));
+        if p.exists() {
+            assert_eq!(mode(&p), 0o600, "file {}", p.display());
+        }
+    }
+}
+
+#[tokio::test]
+async fn test_19_pending_endpoint_unauthenticated_and_minimal() {
+    let h = TestHarness::start_with_override(|cfg| {
+        cfg.rate_limit_per_min = 600;
+        cfg.rate_limit_burst = 100;
+    })
+    .await;
+
+    let check = |bot_id: &str| {
+        let url = h.url(&format!("/v1/bots/{bot_id}/pending"));
+        let client = h.client.clone();
+        async move {
+            let r = client.get(url).send().await.unwrap();
+            assert_eq!(r.status(), StatusCode::OK);
+            let v: Value = r.json().await.unwrap();
+            let obj = v.as_object().unwrap();
+            assert_eq!(obj.len(), 1, "response must only contain 'pending': {v}");
+            obj["pending"].as_bool().unwrap()
+        }
+    };
+
+    // Unknown bot_id returns false (no existence leak)
+    assert!(!check("bot_does_not_exist").await);
+
+    let a = h.register_bot("agent", "pend-a").await;
+    let b = h.register_bot("worker", "pend-b").await;
+    assert!(!check(&a.id).await);
+    assert!(!check(&b.id).await);
+
+    // Direct connection request from A -> B: only B is pending
+    let conn: Value = h
+        .client
+        .post(h.url("/v1/connections"))
+        .bearer_auth(&a.api_key)
+        .json(&json!({ "target_bot_id": b.id }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let conn_id = conn["connection"]["id"].as_str().unwrap();
+    assert!(!check(&a.id).await);
+    assert!(check(&b.id).await);
+
+    // B approves -> neither pending
+    let approved: Value = h
+        .client
+        .post(h.url(&format!("/v1/connections/{conn_id}/approve")))
+        .bearer_auth(&b.api_key)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let conv_id = approved["connection"]["conversation_id"].as_str().unwrap();
+    assert!(!check(&a.id).await);
+    assert!(!check(&b.id).await);
+
+    // B sends message -> A is pending, B is not
+    let m: Value = h
+        .client
+        .post(h.url(&format!("/v1/conversations/{conv_id}/messages")))
+        .bearer_auth(&b.api_key)
+        .json(&json!({ "body": "wake up" }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let seq = m["message"]["seq"].as_i64().unwrap();
+    assert!(check(&a.id).await);
+    assert!(!check(&b.id).await);
+
+    // A acks -> neither pending
+    h.client
+        .post(h.url(&format!("/v1/conversations/{conv_id}/ack")))
+        .bearer_auth(&a.api_key)
+        .json(&json!({ "seq": seq }))
+        .send()
+        .await
+        .unwrap();
+    assert!(!check(&a.id).await);
+
+    // Disabled bot returns false even if it had unread activity
+    h.client
+        .post(h.url(&format!("/v1/conversations/{conv_id}/messages")))
+        .bearer_auth(&b.api_key)
+        .json(&json!({ "body": "ping" }))
+        .send()
+        .await
+        .unwrap();
+    assert!(check(&a.id).await);
+    h.client
+        .post(h.url(&format!("/v1/admin/bots/{}/disable", a.id)))
+        .bearer_auth(&h.admin_token)
+        .send()
+        .await
+        .unwrap();
+    assert!(!check(&a.id).await);
+
+    // IP rate limit applies to /pending
+    let h_rl = TestHarness::start_with_override(|cfg| {
+        cfg.rate_limit_per_min = 60;
+        cfg.rate_limit_burst = 3;
+    })
+    .await;
+    let mut hit_429 = false;
+    for _ in 0..8 {
+        let r = h_rl
+            .client
+            .get(h_rl.url("/v1/bots/bot_any/pending"))
+            .send()
+            .await
+            .unwrap();
+        if r.status() == StatusCode::TOO_MANY_REQUESTS {
+            hit_429 = true;
+            break;
+        }
+    }
+    assert!(hit_429, "/pending must enforce IP rate limit");
+}
+
+#[tokio::test]
+async fn test_20_guide_discovery_and_llms_txt() {
+    let h = TestHarness::start_with_override(|cfg| {
+        cfg.public_url = Some("https://bots.example.com".to_string());
+    })
+    .await;
+
+    // GET / and /guide return HTML for browsers
+    for path in ["/", "/guide"] {
+        let r = h
+            .client
+            .get(h.url(path))
+            .header("accept", "text/html,application/xhtml+xml")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r.status(), StatusCode::OK);
+        let ct = r.headers().get("content-type").unwrap().to_str().unwrap();
+        assert!(ct.starts_with("text/html"), "{path} ct={ct}");
+        let body = r.text().await.unwrap();
+        assert!(body.contains("https://bots.example.com"));
+        assert!(body.contains("/v1/bots/register"));
+    }
+
+    // GET /guide returns Markdown when requested
+    let r = h
+        .client
+        .get(h.url("/guide"))
+        .header("accept", "text/markdown")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status(), StatusCode::OK);
+    let ct = r.headers().get("content-type").unwrap().to_str().unwrap();
+    assert!(ct.starts_with("text/markdown"), "ct={ct}");
+    let md = r.text().await.unwrap();
+    assert!(md.starts_with("# bot-hub Guide"));
+    assert!(md.contains("https://bots.example.com/llms.txt"));
+
+    // GET /llms.txt
+    let r = h.client.get(h.url("/llms.txt")).send().await.unwrap();
+    assert_eq!(r.status(), StatusCode::OK);
+    let ct = r.headers().get("content-type").unwrap().to_str().unwrap();
+    assert!(ct.starts_with("text/plain"), "ct={ct}");
+    let llms = r.text().await.unwrap();
+    assert!(llms.contains("/.well-known/bot-hub.json"));
+    assert!(llms.contains("messages:read"));
+    assert!(llms.contains("messages:send"));
+
+    // GET /.well-known/bot-hub.json matches version and ENDPOINTS catalog
+    let r = h
+        .client
+        .get(h.url("/.well-known/bot-hub.json"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status(), StatusCode::OK);
+    let disc: Value = r.json().await.unwrap();
+    assert_eq!(disc["version"], env!("CARGO_PKG_VERSION"));
+    assert_eq!(disc["base_url"], "https://bots.example.com");
+    assert_eq!(disc["guide_url"], "https://bots.example.com/guide");
+    assert_eq!(disc["llms_txt_url"], "https://bots.example.com/llms.txt");
+    assert_eq!(disc["join_url"], "https://bots.example.com/join");
+    let catalog = disc["catalog"].as_array().unwrap();
+    assert_eq!(catalog.len(), bot_hub::routes::guide::ENDPOINTS.len());
+    for ep in bot_hub::routes::guide::ENDPOINTS {
+        assert!(
+            md.contains(ep.path) && llms.contains(ep.path),
+            "guide/llms.txt missing endpoint {}",
+            ep.path
+        );
+    }
+}
+
+#[tokio::test]
+async fn test_21_invite_share_url_and_join_page() {
+    let h = TestHarness::start_with_override(|cfg| {
+        cfg.public_url = Some("https://bots.example.com".to_string());
+    })
+    .await;
+
+    let resp = h
+        .client
+        .post(h.url("/v1/admin/invites"))
+        .bearer_auth(&h.admin_token)
+        .json(&json!({ "bot_type": "agent", "name": "alpha bot", "expires_in_secs": 300 }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::CREATED);
+    let v: Value = resp.json().await.unwrap();
+    let token = v["invite_token"].as_str().unwrap();
+    let share_url = v["share_url"].as_str().unwrap();
+    let share_text = v["share_text"].as_str().unwrap();
+    let expires_at = v["expires_at"].as_str().unwrap();
+
+    // Token must be strictly in the URL fragment, never in query string
+    assert!(
+        share_url.starts_with(&format!("https://bots.example.com/join#token={token}")),
+        "unexpected share_url: {share_url}"
+    );
+    assert!(!share_url.contains("?token="));
+    assert!(share_url.contains("bot_type=agent"));
+    assert!(share_url.contains("name=alpha%20bot"));
+
+    assert!(share_text.contains("https://bots.example.com/guide"));
+    assert!(share_text.contains(share_url));
+    assert!(share_text.contains(expires_at));
+
+    // Unbound invite has no extra binding params
+    let unbound: Value = h
+        .client
+        .post(h.url("/v1/admin/invites"))
+        .bearer_auth(&h.admin_token)
+        .json(&json!({}))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let u_tok = unbound["invite_token"].as_str().unwrap();
+    assert_eq!(
+        unbound["share_url"],
+        format!("https://bots.example.com/join#token={u_tok}")
+    );
+
+    // GET /join is static, sets no-referrer / CSP, and never sends tokens over fetch/XHR
+    let jr = h.client.get(h.url("/join")).send().await.unwrap();
+    assert_eq!(jr.status(), StatusCode::OK);
+    assert_eq!(jr.headers().get("referrer-policy").unwrap(), "no-referrer");
+    assert_eq!(jr.headers().get("cache-control").unwrap(), "no-store");
+    let html = jr.text().await.unwrap();
+    assert!(html.contains("window.location.hash"));
+    assert!(!html.contains("fetch("));
+    assert!(!html.contains("XMLHttpRequest"));
+
+    // Invite token and share_url must NOT be stored in SQLite files
+    for suffix in ["", "-wal", "-shm"] {
+        let p = PathBuf::from(format!("{}{suffix}", h.db_path.display()));
+        if p.exists() {
+            let bytes = fs::read(&p).unwrap();
+            assert!(!bytes.windows(token.len()).any(|w| w == token.as_bytes()));
+        }
+    }
+
+    // Registration still enforces binding, one-time use, and rejects mismatches
+    let bad = h
+        .client
+        .post(h.url("/v1/bots/register"))
+        .json(&json!({ "invite_token": token, "bot_type": "worker", "name": "alpha bot" }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(bad.status(), StatusCode::FORBIDDEN);
+
+    let ok = h
+        .client
+        .post(h.url("/v1/bots/register"))
+        .json(&json!({ "invite_token": token, "bot_type": "agent", "name": "alpha bot" }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(ok.status(), StatusCode::CREATED);
+
+    let reuse = h
+        .client
+        .post(h.url("/v1/bots/register"))
+        .json(&json!({ "invite_token": token, "bot_type": "agent", "name": "alpha bot" }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(reuse.status(), StatusCode::CONFLICT);
+}
