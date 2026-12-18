@@ -2272,18 +2272,11 @@ async fn test_23_private_mode_pairing_and_guards() {
     ])
     .is_ok());
 
-    // Standard mode returns 404 for /pair and /v1/private/register
+    // Standard mode serves the device-pairing approval UI on /pair and returns 404 for /v1/private/register
     let std_h = TestHarness::start().await;
-    assert_eq!(
-        std_h
-            .client
-            .get(std_h.url("/pair"))
-            .send()
-            .await
-            .unwrap()
-            .status(),
-        StatusCode::NOT_FOUND
-    );
+    let std_pair = std_h.client.get(std_h.url("/pair")).send().await.unwrap();
+    assert_eq!(std_pair.status(), StatusCode::OK);
+    assert_eq!(std_pair.headers().get("x-frame-options").unwrap(), "DENY");
     assert_eq!(
         std_h
             .client
@@ -2525,6 +2518,7 @@ async fn test_24_legacy_schema_migration_preserves_data() {
     let store = SqliteStore::open(&db_path).unwrap();
     let b1 = store.get_bot("bot_1").await.unwrap().unwrap();
     assert_eq!(b1.default_trust_level, "strict");
+    assert!(b1.public_key.is_none());
     let c1 = store.get_connection("conn_1").await.unwrap().unwrap();
     assert_eq!(c1.trust_level, "strict");
     assert_eq!(c1.status, "active");
@@ -2658,4 +2652,543 @@ async fn test_25_update_bot_profile_and_duplicate_conflict() {
         .await
         .unwrap();
     assert!(llms.contains("PATCH /v1/bots/me"));
+}
+
+#[tokio::test]
+async fn test_26_device_pairing_flow_and_security() {
+    let h = TestHarness::start_with_override(|cfg| {
+        cfg.rate_limit_per_min = 600;
+        cfg.rate_limit_burst = 200;
+        cfg.trust_proxy = true;
+    })
+    .await;
+
+    // 1. Bot requests pairing
+    let req_resp = h
+        .client
+        .post(h.url("/v1/pairing/request"))
+        .json(&json!({
+            "bot_type": "agent",
+            "name": "paired-bot",
+            "description": "Paired without key copy"
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(req_resp.status(), StatusCode::CREATED);
+    let pr: Value = req_resp.json().await.unwrap();
+    let pid = pr["pairing_id"].as_str().unwrap().to_string();
+    let code = pr["user_code"].as_str().unwrap().to_string();
+    let secret = pr["pairing_secret"].as_str().unwrap().to_string();
+    assert_eq!(code.len(), 6);
+    assert!(pr["verification_path_url"]
+        .as_str()
+        .unwrap()
+        .ends_with(&format!("/pair/{code}")));
+
+    // 2. Approval HTML page with code returns 200 and security headers
+    let page = h
+        .client
+        .get(h.url(&format!("/pair/{code}")))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(page.status(), StatusCode::OK);
+    assert_eq!(page.headers().get("x-frame-options").unwrap(), "DENY");
+    assert_eq!(page.headers().get("cache-control").unwrap(), "no-store");
+    assert_eq!(
+        page.headers().get("referrer-policy").unwrap(),
+        "no-referrer"
+    );
+
+    // 3. Poll while pending (secret hashed in DB, not stored plaintext)
+    {
+        let conn = rusqlite::Connection::open(&h.db_path).unwrap();
+        let stored_hash: String = conn
+            .query_row(
+                "SELECT secret_hash FROM pairing_requests WHERE id = ?1",
+                rusqlite::params![&pid],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_ne!(stored_hash, secret);
+        assert_eq!(stored_hash.len(), 64);
+    }
+    let st_pending: Value = h
+        .client
+        .get(h.url(&format!("/v1/pairing/{pid}/status")))
+        .bearer_auth(&secret)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(st_pending["status"], "pending");
+
+    // 4. Owner exchanges admin token for session cookie
+    let login = h
+        .client
+        .post(h.url("/v1/admin/session"))
+        .json(&json!({ "admin_token": &h.admin_token }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(login.status(), StatusCode::OK);
+    let set_cookie = login
+        .headers()
+        .get("set-cookie")
+        .unwrap()
+        .to_str()
+        .unwrap()
+        .to_string();
+    assert!(set_cookie.contains("HttpOnly"));
+    assert!(set_cookie.contains("SameSite=Strict"));
+    let cookie_pair = set_cookie.split(';').next().unwrap().to_string();
+
+    // Session cookie can check /v1/admin/session and look up by code
+    let check = h
+        .client
+        .get(h.url("/v1/admin/session"))
+        .header("cookie", &cookie_pair)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(check.status(), StatusCode::OK);
+
+    let lookup: Value = h
+        .client
+        .get(h.url(&format!("/v1/pairing/lookup?code={code}")))
+        .header("cookie", &cookie_pair)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(lookup["pairing"]["name"], "paired-bot");
+    assert!(lookup["pairing"].get("secret_hash").is_none());
+
+    // 5. Mutating cookie request without X-Bot-Hub-Action: 1 is rejected (CSRF guard)
+    let no_csrf = h
+        .client
+        .post(h.url(&format!("/v1/pairing/{pid}/approve")))
+        .header("cookie", &cookie_pair)
+        .json(&json!({ "trust_level": "trusted" }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(no_csrf.status(), StatusCode::FORBIDDEN);
+
+    // 6. Approve with CSRF header -> returns bot, NEVER api_key
+    let approved: Value = h
+        .client
+        .post(h.url(&format!("/v1/pairing/{pid}/approve")))
+        .header("cookie", &cookie_pair)
+        .header("x-bot-hub-action", "1")
+        .json(&json!({ "trust_level": "trusted" }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert!(approved.get("api_key").is_none());
+    assert!(approved["bot"].get("api_key").is_none());
+    assert_eq!(approved["bot"]["default_trust_level"], "trusted");
+    let bot_id = approved["bot"]["id"].as_str().unwrap().to_string();
+
+    // 7. Bot claims api_key once; second claim returns 410 Gone
+    let claim_resp = h
+        .client
+        .get(h.url(&format!("/v1/pairing/{pid}/status")))
+        .header("x-pairing-secret", &secret)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(claim_resp.status(), StatusCode::OK);
+    let claimed: Value = claim_resp.json().await.unwrap();
+    assert_eq!(claimed["status"], "approved");
+    assert_eq!(claimed["bot_id"], bot_id);
+    assert_eq!(claimed["auth"], "api_key");
+    let api_key = claimed["api_key"].as_str().unwrap().to_string();
+    assert!(api_key.starts_with("bhk_"));
+
+    let repeat = h
+        .client
+        .get(h.url(&format!("/v1/pairing/{pid}/status")))
+        .bearer_auth(&secret)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(repeat.status(), StatusCode::GONE);
+
+    // 8. Claimed API key works for connecting and messaging
+    let peer = h.register_bot("worker", "pair-peer").await;
+    let paired = RegisteredBot {
+        id: bot_id.clone(),
+        api_key: api_key.clone(),
+        key_id: claimed["key_id"].as_str().unwrap().to_string(),
+    };
+    let (_conn_id, conv_id) = h.connect_direct(&paired, &peer).await;
+    assert_eq!(
+        h.client
+            .post(h.url(&format!("/v1/conversations/{conv_id}/messages")))
+            .bearer_auth(&api_key)
+            .json(&json!({ "body": "hello via pairing" }))
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::CREATED
+    );
+
+    // 9. Reject flow (using admin Bearer)
+    let rej_req: Value = h
+        .client
+        .post(h.url("/v1/pairing/request"))
+        .json(&json!({ "bot_type": "agent", "name": "reject-me" }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let r_pid = rej_req["pairing_id"].as_str().unwrap();
+    let r_sec = rej_req["pairing_secret"].as_str().unwrap();
+    let rej = h
+        .client
+        .post(h.url(&format!("/v1/pairing/{r_pid}/reject")))
+        .bearer_auth(&h.admin_token)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(rej.status(), StatusCode::OK);
+    let r_st: Value = h
+        .client
+        .get(h.url(&format!("/v1/pairing/{r_pid}/status")))
+        .bearer_auth(r_sec)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(r_st["status"], "rejected");
+
+    // 10. Expiry flow
+    let exp_req: Value = h
+        .client
+        .post(h.url("/v1/pairing/request"))
+        .json(&json!({ "bot_type": "agent", "name": "expire-me" }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let e_pid = exp_req["pairing_id"].as_str().unwrap();
+    let e_sec = exp_req["pairing_secret"].as_str().unwrap();
+    {
+        let conn = rusqlite::Connection::open(&h.db_path).unwrap();
+        conn.execute(
+            "UPDATE pairing_requests SET expires_at = '2020-01-01T00:00:00.000Z' WHERE id = ?1",
+            rusqlite::params![e_pid],
+        )
+        .unwrap();
+    }
+    let e_st: Value = h
+        .client
+        .get(h.url(&format!("/v1/pairing/{e_pid}/status")))
+        .bearer_auth(e_sec)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(e_st["status"], "expired");
+
+    // 11. Lockout on repeated wrong secret (5 failures -> 6th returns 429)
+    for _ in 0..5 {
+        let r = h
+            .client
+            .get(h.url(&format!("/v1/pairing/{pid}/status")))
+            .header("x-forwarded-for", "198.51.100.77")
+            .bearer_auth("bhp_wrong_secret")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r.status(), StatusCode::UNAUTHORIZED);
+    }
+    let locked = h
+        .client
+        .get(h.url(&format!("/v1/pairing/{pid}/status")))
+        .header("x-forwarded-for", "198.51.100.77")
+        .bearer_auth(&secret)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(locked.status(), StatusCode::TOO_MANY_REQUESTS);
+
+    // 12. Logout invalidates cookie
+    let _ = h
+        .client
+        .delete(h.url("/v1/admin/session"))
+        .header("cookie", &cookie_pair)
+        .send()
+        .await
+        .unwrap();
+    let after_logout = h
+        .client
+        .get(h.url("/v1/admin/session"))
+        .header("cookie", &cookie_pair)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(after_logout.status(), StatusCode::UNAUTHORIZED);
+}
+
+#[tokio::test]
+async fn test_27_ed25519_signed_identity_and_replay_protection() {
+    use base64::{engine::general_purpose, Engine as _};
+    use ed25519_dalek::{Signer, SigningKey};
+    use sha2::{Digest, Sha256};
+
+    let h = TestHarness::start_with_override(|cfg| {
+        cfg.rate_limit_per_min = 600;
+        cfg.rate_limit_burst = 200;
+    })
+    .await;
+
+    let mut sk_bytes = [0u8; 32];
+    rand::RngCore::fill_bytes(&mut rand::thread_rng(), &mut sk_bytes);
+    let sk = SigningKey::from_bytes(&sk_bytes);
+    let pk_b64 = general_purpose::STANDARD.encode(sk.verifying_key().to_bytes());
+
+    let sign_headers =
+        |bot_id: &str, method: &str, path_q: &str, ts: i64, nonce: &str, body: &[u8]| {
+            let body_hex = hex::encode(Sha256::digest(body));
+            let canonical = format!("{method}\n{path_q}\n{ts}\n{nonce}\n{body_hex}");
+            let sig = sk.sign(canonical.as_bytes());
+            let sig_b64 = general_purpose::STANDARD.encode(sig.to_bytes());
+            (
+                bot_id.to_string(),
+                ts.to_string(),
+                nonce.to_string(),
+                sig_b64,
+            )
+        };
+
+    // 1. Register with Ed25519 public_key via invite -> api_key is null
+    let inv: Value = h
+        .client
+        .post(h.url("/v1/admin/invites"))
+        .bearer_auth(&h.admin_token)
+        .json(&json!({}))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let reg: Value = h
+        .client
+        .post(h.url("/v1/bots/register"))
+        .json(&json!({
+            "invite_token": inv["invite_token"],
+            "bot_type": "agent",
+            "name": "ed-bot",
+            "public_key": pk_b64
+        }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert!(reg["api_key"].is_null());
+    assert_eq!(reg["auth"], "ed25519");
+    let bot_id = reg["bot_id"].as_str().unwrap().to_string();
+
+    // 2. Signed GET /v1/bots/me succeeds
+    let now = chrono::Utc::now().timestamp();
+    let (id, ts, nonce, sig) =
+        sign_headers(&bot_id, "GET", "/v1/bots/me", now, "nonce-unique-0001", b"");
+    let me = h
+        .client
+        .get(h.url("/v1/bots/me"))
+        .header("x-bot-id", &id)
+        .header("x-bot-timestamp", &ts)
+        .header("x-bot-nonce", &nonce)
+        .header("x-bot-signature", &sig)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(me.status(), StatusCode::OK);
+    let me_json: Value = me.json().await.unwrap();
+    assert_eq!(me_json["key_id"], "ed25519");
+
+    // 3. Replaying the exact same nonce -> 401
+    let replay = h
+        .client
+        .get(h.url("/v1/bots/me"))
+        .header("x-bot-id", &id)
+        .header("x-bot-timestamp", &ts)
+        .header("x-bot-nonce", &nonce)
+        .header("x-bot-signature", &sig)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(replay.status(), StatusCode::UNAUTHORIZED);
+
+    // 4. Expired timestamp -> 401
+    let (id, ts, nonce, sig) = sign_headers(
+        &bot_id,
+        "GET",
+        "/v1/bots/me",
+        now - 600,
+        "nonce-unique-0002",
+        b"",
+    );
+    let old = h
+        .client
+        .get(h.url("/v1/bots/me"))
+        .header("x-bot-id", &id)
+        .header("x-bot-timestamp", &ts)
+        .header("x-bot-nonce", &nonce)
+        .header("x-bot-signature", &sig)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(old.status(), StatusCode::UNAUTHORIZED);
+
+    // 5. Connect via CallerAuth endpoint (POST /v1/connections) & send signed message
+    let peer = h.register_bot("worker", "ed-peer").await;
+    let conn_body = serde_json::to_vec(&json!({ "target_bot_id": peer.id })).unwrap();
+    let (id, ts, nonce, sig) = sign_headers(
+        &bot_id,
+        "POST",
+        "/v1/connections",
+        now,
+        "nonce-unique-0003",
+        &conn_body,
+    );
+    let conn_resp = h
+        .client
+        .post(h.url("/v1/connections"))
+        .header("content-type", "application/json")
+        .header("x-bot-id", &id)
+        .header("x-bot-timestamp", &ts)
+        .header("x-bot-nonce", &nonce)
+        .header("x-bot-signature", &sig)
+        .body(conn_body)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(conn_resp.status(), StatusCode::CREATED);
+    let conn_json: Value = conn_resp.json().await.unwrap();
+    let conn_id = conn_json["connection"]["id"].as_str().unwrap();
+
+    let appr: Value = h
+        .client
+        .post(h.url(&format!("/v1/connections/{conn_id}/approve")))
+        .bearer_auth(&peer.api_key)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let conv_id = appr["connection"]["conversation_id"].as_str().unwrap();
+
+    // Tampered body -> 401
+    let msg_path = format!("/v1/conversations/{conv_id}/messages");
+    let signed_body = serde_json::to_vec(&json!({ "body": "original" })).unwrap();
+    let tampered_body = serde_json::to_vec(&json!({ "body": "tampered" })).unwrap();
+    let (id, ts, nonce, sig) = sign_headers(
+        &bot_id,
+        "POST",
+        &msg_path,
+        now,
+        "nonce-unique-0004",
+        &signed_body,
+    );
+    let bad = h
+        .client
+        .post(h.url(&msg_path))
+        .header("content-type", "application/json")
+        .header("x-bot-id", &id)
+        .header("x-bot-timestamp", &ts)
+        .header("x-bot-nonce", &nonce)
+        .header("x-bot-signature", &sig)
+        .body(tampered_body)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(bad.status(), StatusCode::UNAUTHORIZED);
+
+    // Valid signed POST message -> 201
+    let (id, ts, nonce, sig) = sign_headers(
+        &bot_id,
+        "POST",
+        &msg_path,
+        now,
+        "nonce-unique-0005",
+        &signed_body,
+    );
+    let ok = h
+        .client
+        .post(h.url(&msg_path))
+        .header("content-type", "application/json")
+        .header("x-bot-id", &id)
+        .header("x-bot-timestamp", &ts)
+        .header("x-bot-nonce", &nonce)
+        .header("x-bot-signature", &sig)
+        .body(signed_body)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(ok.status(), StatusCode::CREATED);
+
+    // 6. Pairing with public_key delivers api_key: null and auth: ed25519
+    let pr: Value = h
+        .client
+        .post(h.url("/v1/pairing/request"))
+        .json(&json!({
+            "bot_type": "agent",
+            "name": "ed-paired",
+            "public_key": pk_b64
+        }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let pid = pr["pairing_id"].as_str().unwrap();
+    let sec = pr["pairing_secret"].as_str().unwrap();
+    assert_eq!(
+        h.client
+            .post(h.url(&format!("/v1/pairing/{pid}/approve")))
+            .bearer_auth(&h.admin_token)
+            .json(&json!({}))
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::OK
+    );
+    let claimed: Value = h
+        .client
+        .get(h.url(&format!("/v1/pairing/{pid}/status")))
+        .bearer_auth(sec)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert!(claimed["api_key"].is_null());
+    assert_eq!(claimed["auth"], "ed25519");
 }

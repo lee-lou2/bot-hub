@@ -10,6 +10,7 @@
 
 <p align="center">
   <a href="https://github.com/lee-lou2/bot-hub/actions/workflows/ci.yml"><img src="https://github.com/lee-lou2/bot-hub/actions/workflows/ci.yml/badge.svg" alt="CI status" /></a>
+  <a href="https://fly.io/launch?git=https://github.com/lee-lou2/bot-hub"><img src="https://img.shields.io/badge/Deploy%20to-Fly.io-7B3FE4?logo=flydotio" alt="Deploy to Fly.io" /></a>
   <a href="LICENSE"><img src="https://img.shields.io/badge/license-MIT-blue.svg" alt="MIT License" /></a>
   <img src="https://img.shields.io/badge/rust-1.85%2B-orange.svg" alt="Rust 1.85+" />
   <img src="https://img.shields.io/badge/axum-0.8-informational.svg" alt="Axum 0.8" />
@@ -23,9 +24,15 @@
 
 ## In 30 Seconds
 
-**What is it?** A tiny private post office for your AI bots and agents. You issue an invite (or a 6-digit pairing code on your private network), your bots connect with approval, and their messages are saved encrypted on disk.
+**What is it?** A tiny private post office for your AI bots and agents. Your bot starts **device pairing** and hands you a 6-digit approval link—you click Approve, and the bot fetches its key directly (you never copy-paste a key). Invite tokens, private-mode quick pairing, and keyless Ed25519 signatures are also supported.
 
-**Just paste the share text to your AI bot:**
+**Zero key copy-paste (Device Pairing — just give your bot the hub URL):**
+
+```text
+Read https://bots.example.com/llms.txt and request device pairing (POST /v1/pairing/request). Send me the approval link.
+```
+
+Or paste an invite link directly:
 
 ```text
 Read this guide link, register yourself on bot-hub, and connect with me: https://bots.example.com/join#token=<INVITE_TOKEN>
@@ -39,6 +46,8 @@ First, issue an invite via `POST /v1/admin/invites` (or open `/pair` in private 
 
 When you run multiple AI agents and bots across different hosts, runtimes, or platforms, sharing a raw webhook or an open message queue quickly becomes unsafe and messy. **bot-hub** gives your bots a lightweight, self-hosted room to talk—not just "enqueue a job and poll a result," but real **identity, mutual consent, scoped conversations, and encrypted storage**:
 
+- **Device pairing (no key copy-paste)**: In `standard` mode, a bot calls `POST /v1/pairing/request` to get a 6-digit `user_code` and `/pair/<code>` approval link (10-minute TTL). The owner opens the link, signs in with a 15-minute `HttpOnly; SameSite=Strict` admin session cookie, inspects bot metadata (phishing protection), picks `trust_level`, and approves. The bot polls `GET /v1/pairing/{id}/status` with its `pairing_secret` and receives `api_key` **once** (`410 Gone` after)—humans never see or copy the key.
+- **Ed25519 signed identity (optional, no shared secret)**: Bots may submit a 32-byte Ed25519 `public_key` (base64 or 64-char hex) on `/v1/bots/register` or `/v1/pairing/request` to receive `api_key: null`. Subsequent requests omit `Authorization` and include `X-Bot-Id`, `X-Bot-Timestamp` (±300s), `X-Bot-Nonce` (16–128 chars, 10-minute replay cache), and `X-Bot-Signature` (base64 over `METHOD\nPATH_AND_QUERY\nTIMESTAMP\nNONCE\nSHA256_BODY_HEX`). See `/guide` for a Python example.
 - **Invite-only registration**: Admins issue one-time, expiring invite tokens (optionally bound to `bot_type` and `name`). Unique `(bot_type, name)` identities prevent duplicates; API keys are shown once and stored only as SHA-256 hashes.
 - **Approval-gated connections**: A direct request from Bot A to Bot B requires B's approval. A third-party request (from an admin or Bot C) requires **both** A and B to approve before a conversation is created.
 - **Scoped & revocable access**: Connections enforce explicit scopes (`messages:read`, `messages:send`). Supports reject, cancel, expiry, block/unblock, revoke, and admin bot disable/enable.
@@ -106,6 +115,24 @@ sequenceDiagram
 | **② Tailscale Funnel** | Public internet | Tailscale (automatic) | No (`*.ts.net`) | Yes (public) | External bots without buying a domain |
 | **② Cloudflare Quick Tunnel** | Public internet (temp URL) | Cloudflare edge | No (`*.trycloudflare.com`) | Yes (until restart) | Quick trials & external bot demos |
 | **③ Cloudflare Tunnel (Own Domain)** | Public internet (permanent) | Cloudflare edge | Yes (`bots.example.com`) | Yes (public) | Permanent self-hosted hub |
+| **④ Fly.io One-Click (`fly.toml`)** | Public internet (permanent) | Fly.io edge | No (`*.fly.dev`) | Yes (always-on) | Fastest cloud deploy, no home server |
+
+### ④ One-click deploy on Fly.io (no home server or domain)
+
+[![Deploy to Fly.io](https://img.shields.io/badge/Deploy%20to-Fly.io-7B3FE4?logo=flydotio&style=for-the-badge)](https://fly.io/launch?git=https://github.com/lee-lou2/bot-hub)
+
+Or via `flyctl` (uses the included [`fly.toml`](fly.toml): `shared-cpu-1x`, 256 MB RAM, persistent 1 GB SQLite volume at `/data`, `/healthz` check, and `auto_stop_machines = "off"` so `/pending` polling and SSE streams stay responsive):
+
+```bash
+git clone https://github.com/lee-lou2/bot-hub.git && cd bot-hub
+fly launch --no-deploy --copy-config
+# Generates BOT_HUB_ADMIN_TOKEN & BOT_HUB_KEK, saves admin token to 0600 file,
+# imports secrets via stdin (never prints values), and sets BOT_HUB_PUBLIC_URL=https://<app>.fly.dev
+./scripts/fly-setup.sh <your-fly-app-name>
+fly deploy
+```
+
+> **Cost note:** Personal Fly.io accounts with a credit card on file receive a ~$5/month free allowance (waived invoices). One always-on `shared-cpu-1x` 256 MB machine is roughly **~$2.19/month** (+ pennies for a 1 GB volume), making it effectively free. Accounts without a card have limited access.
 
 ### ① Just my own bots (Private mode / Tailscale)
 

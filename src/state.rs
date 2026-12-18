@@ -145,6 +145,139 @@ impl PairingStore {
     }
 }
 
+/// In-memory session store for short-lived browser admin login cookies on `/pair`.
+#[derive(Default)]
+pub struct AdminSessionStore {
+    sessions: Mutex<HashMap<String, Instant>>,
+}
+
+impl AdminSessionStore {
+    pub const TTL_SECS: u64 = 900; // 15 minutes
+
+    pub fn create(&self, token: String) {
+        let now = Instant::now();
+        let mut map = self.sessions.lock().unwrap_or_else(|e| e.into_inner());
+        map.retain(|_, exp| *exp > now);
+        if map.len() >= 100 {
+            if let Some(oldest) = map
+                .iter()
+                .min_by_key(|(_, exp)| *exp)
+                .map(|(k, _)| k.clone())
+            {
+                map.remove(&oldest);
+            }
+        }
+        map.insert(token, now + Duration::from_secs(Self::TTL_SECS));
+    }
+
+    pub fn validate(&self, token: &str) -> bool {
+        let now = Instant::now();
+        let mut map = self.sessions.lock().unwrap_or_else(|e| e.into_inner());
+        map.retain(|_, exp| *exp > now);
+        map.get(token).map(|exp| *exp > now).unwrap_or(false)
+    }
+
+    pub fn remove(&self, token: &str) {
+        let mut map = self.sessions.lock().unwrap_or_else(|e| e.into_inner());
+        map.remove(token);
+    }
+}
+
+/// In-memory replay-protection cache for Ed25519 request nonces.
+#[derive(Default)]
+pub struct NonceCache {
+    seen: Mutex<HashMap<String, Instant>>,
+}
+
+impl NonceCache {
+    const TTL_SECS: u64 = 600; // 10 minutes (covers +/- 5m timestamp window)
+
+    /// Returns `true` if `key` is fresh and recorded; `false` if already seen (replay).
+    pub fn check_and_insert(&self, key: String) -> bool {
+        let now = Instant::now();
+        let mut map = self.seen.lock().unwrap_or_else(|e| e.into_inner());
+        if map.len() > 2048 {
+            map.retain(|_, exp| *exp > now);
+        }
+        if let Some(exp) = map.get(&key) {
+            if *exp > now {
+                return false;
+            }
+        }
+        map.insert(key, now + Duration::from_secs(Self::TTL_SECS));
+        true
+    }
+}
+
+type LockoutState = (HashMap<String, (u32, Instant)>, Option<(u32, Instant)>);
+
+/// Atomic per-IP + global failure lockout tracker for device pairing and admin login.
+#[derive(Default)]
+pub struct LockoutTracker {
+    inner: Mutex<LockoutState>,
+}
+
+impl LockoutTracker {
+    pub fn check(
+        &self,
+        key: &str,
+        max_ip: u32,
+        max_global: u32,
+        window_secs: u64,
+    ) -> AppResult<()> {
+        let now = Instant::now();
+        let window = Duration::from_secs(window_secs);
+        let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        let (ref mut map, ref mut global) = *guard;
+        if map.len() > 256 {
+            map.retain(|_, (_, since)| now.duration_since(*since) < window);
+        }
+        if let Some((gc, gs)) = *global {
+            if now.duration_since(gs) >= window {
+                *global = None;
+            } else if gc >= max_global {
+                return Err(AppError::RateLimited {
+                    retry_after_secs: window_secs
+                        - now.duration_since(gs).as_secs().min(window_secs - 1),
+                });
+            }
+        }
+        if let Some((c, s)) = map.get(key).copied() {
+            if now.duration_since(s) >= window {
+                map.remove(key);
+            } else if c >= max_ip {
+                return Err(AppError::RateLimited {
+                    retry_after_secs: window_secs
+                        - now.duration_since(s).as_secs().min(window_secs - 1),
+                });
+            }
+        }
+        Ok(())
+    }
+
+    pub fn record_failure(&self, key: &str, window_secs: u64) {
+        let now = Instant::now();
+        let window = Duration::from_secs(window_secs);
+        let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        let (ref mut map, ref mut global) = *guard;
+        let rec = map.entry(key.to_string()).or_insert((0, now));
+        if now.duration_since(rec.1) >= window {
+            *rec = (1, now);
+        } else {
+            rec.0 += 1;
+        }
+        match global {
+            Some((gc, gs)) if now.duration_since(*gs) < window => *gc += 1,
+            other => *other = Some((1, now)),
+        }
+    }
+
+    pub fn clear(&self, key: &str) {
+        let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        guard.0.remove(key);
+    }
+}
+
 #[derive(Clone)]
 pub struct AppState {
     pub config: Arc<Config>,
@@ -152,6 +285,9 @@ pub struct AppState {
     pub events: Arc<EventBus>,
     pub rate_limiter: Arc<RateLimiter>,
     pub pairing: Arc<PairingStore>,
+    pub admin_sessions: Arc<AdminSessionStore>,
+    pub nonces: Arc<NonceCache>,
+    pub pairing_lockout: Arc<LockoutTracker>,
 }
 
 impl AppState {
@@ -163,6 +299,9 @@ impl AppState {
             events: Arc::new(EventBus::new()),
             rate_limiter: Arc::new(rate_limiter),
             pairing: Arc::new(PairingStore::default()),
+            admin_sessions: Arc::new(AdminSessionStore::default()),
+            nonces: Arc::new(NonceCache::default()),
+            pairing_lockout: Arc::new(LockoutTracker::default()),
         }
     }
 

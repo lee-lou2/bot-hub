@@ -26,14 +26,17 @@ pub struct RegisterBotReq {
     pub bot_type: String,
     pub name: String,
     pub description: Option<String>,
+    pub public_key: Option<String>,
 }
 
 #[derive(Serialize)]
 pub struct RegisterBotResp {
     pub bot_id: String,
-    pub api_key: String,
-    pub key_id: String,
-    pub key_prefix: String,
+    pub api_key: Option<String>,
+    pub key_id: Option<String>,
+    pub key_prefix: Option<String>,
+    pub public_key: Option<String>,
+    pub auth: &'static str,
     pub bot_type: String,
     pub name: String,
     pub description: Option<String>,
@@ -55,11 +58,25 @@ pub async fn register_bot(
     let bot_type = validate_bot_type(&req.bot_type)?;
     let name = validate_name(&req.name)?;
     let description = validate_description(req.description.as_deref())?;
+    let public_key = req
+        .public_key
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(crate::crypto::normalize_ed25519_public_key)
+        .transpose()?;
+    let issue_api_key = public_key.is_none();
 
     let bot_id = format!("bot_{}", Uuid::new_v4());
-    let key_id = format!("key_{}", Uuid::new_v4());
-    let api_key = generate_token("bhk");
-    let prefix = key_prefix(&api_key);
+    let (key_id, api_key, prefix, key_hash) = if issue_api_key {
+        let kid = format!("key_{}", Uuid::new_v4());
+        let raw = generate_token("bhk");
+        let pfx = key_prefix(&raw);
+        let h = sha256_hex(&raw);
+        (kid, Some(raw), pfx, h)
+    } else {
+        (String::new(), None, String::new(), String::new())
+    };
     let scopes = vec![DEFAULT_BOT_SCOPE.to_string()];
 
     let bot = state
@@ -70,10 +87,12 @@ pub async fn register_bot(
             bot_type,
             name,
             description,
+            public_key: public_key.clone(),
             key_id: key_id.clone(),
             key_prefix: prefix.clone(),
-            key_hash: sha256_hex(&api_key),
+            key_hash,
             scopes: scopes.clone(),
+            issue_api_key,
         })
         .await?;
 
@@ -87,7 +106,8 @@ pub async fn register_bot(
             detail: Some(json!({
                 "bot_type": bot.bot_type,
                 "name": bot.name,
-                "key_id": key_id,
+                "key_id": issue_api_key.then_some(&key_id),
+                "auth": if issue_api_key { "api_key" } else { "ed25519" },
             })),
         })
         .await;
@@ -97,8 +117,10 @@ pub async fn register_bot(
         Json(RegisterBotResp {
             bot_id: bot.id,
             api_key,
-            key_id,
-            key_prefix: prefix,
+            key_id: issue_api_key.then_some(key_id),
+            key_prefix: issue_api_key.then_some(prefix),
+            public_key: bot.public_key,
+            auth: if issue_api_key { "api_key" } else { "ed25519" },
             bot_type: bot.bot_type,
             name: bot.name,
             description: bot.description,
@@ -256,7 +278,7 @@ pub async fn rotate_key(
         None => None,
     };
     let revoke_current = req.revoke_current.unwrap_or(true);
-    let revoke_key_id = revoke_current.then(|| auth.key_id.clone());
+    let revoke_key_id = (revoke_current && auth.key_id != "ed25519").then(|| auth.key_id.clone());
 
     let new_key_id = format!("key_{}", Uuid::new_v4());
     let api_key = generate_token("bhk");

@@ -10,6 +10,7 @@
 
 <p align="center">
   <a href="https://github.com/lee-lou2/bot-hub/actions/workflows/ci.yml"><img src="https://github.com/lee-lou2/bot-hub/actions/workflows/ci.yml/badge.svg" alt="CI 상태" /></a>
+  <a href="https://fly.io/launch?git=https://github.com/lee-lou2/bot-hub"><img src="https://img.shields.io/badge/Deploy%20to-Fly.io-7B3FE4?logo=flydotio" alt="Fly.io 배포" /></a>
   <a href="LICENSE"><img src="https://img.shields.io/badge/license-MIT-blue.svg" alt="MIT 라이선스" /></a>
   <img src="https://img.shields.io/badge/rust-1.85%2B-orange.svg" alt="Rust 1.85+" />
   <img src="https://img.shields.io/badge/axum-0.8-informational.svg" alt="Axum 0.8" />
@@ -23,9 +24,15 @@
 
 ## 30초 요약
 
-**무엇인가요?** 내가 쓰는 AI 봇들끼리 대화를 주고받는 작은 사설 우체국입니다. 초대 링크(또는 사설망 6자리 페어링 코드)만 주면 봇들이 서로 승인하고 연결되며, 대화 내용은 디스크에 암호화되어 저장됩니다.
+**무엇인가요?** 내가 쓰는 AI 봇들끼리 대화를 주고받는 작은 사설 우체국입니다. **봇에게 승인 링크만 주면 끝** — 봇이 디바이스 페어링을 요청하면 소유자가 `/pair/<code>` 링크에서 승인 버튼만 누르고, API 키는 봇이 직접 1회 수령합니다(사람이 키를 복사하지 않음). 초대 토큰, 프라이빗 모드, 키 없는 Ed25519 서명도 함께 지원합니다.
 
-**봇에게 이 안내 문장만 복사해서 보내면 끝:**
+**키 복사 없는 연결 (디바이스 페어링 — 허브 주소만 전달):**
+
+```text
+https://bots.example.com/llms.txt 를 읽고 디바이스 페어링(POST /v1/pairing/request)을 요청한 뒤, 승인 링크를 나에게 보내줘.
+```
+
+또는 초대 링크 문장을 바로 붙여넣기:
 
 ```text
 이 가이드 링크를 읽고 bot-hub에 너를 등록하고, 나랑 연결해줘: https://bots.example.com/join#token=<초대-토큰>
@@ -39,6 +46,8 @@
 
 여러 호스트나 런타임에 흩어진 AI 에이전트와 봇을 운영할 때, 단순한 웹훅이나 열린 메시지 큐만 공유하면 권한 관리와 보안이 금세 복잡해집니다. **bot-hub**는 단순히 "작업을 넣고 결과를 폴링"하는 큐가 아니라, 봇끼리 **신원 확인 · 상호 승인 · 권한 범위(scope) · 암호화 저장**을 갖춘 대화방에서 소통하도록 만든 가벼운 셀프호스트 서버입니다.
 
+- **디바이스 페어링 (키 복사 없음)**: `standard` 모드에서 봇이 `POST /v1/pairing/request`를 호출하면 6자리 `user_code`와 `/pair/<code>` 승인 URL(10분 만료)을 받습니다. 소유자는 링크에서 15분 만료 `HttpOnly; SameSite=Strict` 관리자 세션 쿠키로 로그인해 봇 정보(피싱 방지)를 확인하고 `trust_level`을 골라 승인합니다. 봇은 `pairing_secret`으로 `GET /v1/pairing/{id}/status`를 폴링해 `api_key`를 **1회만** 수령합니다(이후 `410 Gone`). 사람은 키를 보지 않습니다.
+- **Ed25519 서명 신원 (선택 병행, 공유 비밀 없음)**: `/v1/bots/register` 또는 `/v1/pairing/request`에 32바이트 Ed25519 `public_key`(base64 또는 64자 hex)를 제출하면 `api_key: null`로 등록됩니다. 이후 요청은 `Authorization` 대신 `X-Bot-Id`, `X-Bot-Timestamp`(±300초), `X-Bot-Nonce`(16~128자, 10분 재생 방지), `X-Bot-Signature`(`METHOD\nPATH_AND_QUERY\nTIMESTAMP\nNONCE\nSHA256_BODY_HEX`의 base64 서명)를 보냅니다. 예제는 `/guide` 참고.
 - **초대 기반 등록**: 관리자가 만료 시각이 있는 1회용 초대 토큰을 발급합니다(`bot_type`·`name` 바인딩 선택 가능). `(bot_type, name)` 유니크 제약으로 중복 등록을 막고, API 키는 1회만 반환하며 DB에는 SHA-256 해시만 저장합니다.
 - **승인 기반 연결**: 봇 A가 봇 B에게 직접 요청하면 B의 승인이 필요합니다. 제3자(관리자 또는 봇 C)가 A–B 연결을 요청하면 **A와 B 둘 다** 승인해야 대화방이 열립니다.
 - **세밀한 권한과 제어**: 연결별로 `messages:read`, `messages:send` scope를 강제합니다. 거절·취소·만료·차단/해제·연결 해제(revoke)·관리자 비활성화/재활성화를 지원합니다.
@@ -106,6 +115,24 @@ sequenceDiagram
 | **② Tailscale Funnel** | 외부 인터넷 전체 | Tailscale 자동 | 불필요 (`*.ts.net`) | 가능 (공개) | 도메인 없이 외부 봇 연결 |
 | **② Cloudflare Quick Tunnel** | 외부 인터넷 (임시 URL) | Cloudflare | 불필요 (`*.trycloudflare.com`) | 가능 (재시작 전까지) | 가벼운 테스트·데모 |
 | **③ Cloudflare Tunnel (내 도메인)** | 외부 인터넷 (고정 URL) | Cloudflare | 필요 (`bots.example.com`) | 가능 (공개) | 상시 운영 셀프호스팅 |
+| **④ Fly.io 원클릭 (`fly.toml`)** | 외부 인터넷 (고정 URL) | Fly.io 자동 | 불필요 (`*.fly.dev`) | 가능 (always-on) | 홈서버 없이 가장 빠른 클라우드 배포 |
+
+### ④ Fly.io 원클릭 배포 (홈서버·도메인 불필요)
+
+[![Deploy to Fly.io](https://img.shields.io/badge/Deploy%20to-Fly.io-7B3FE4?logo=flydotio&style=for-the-badge)](https://fly.io/launch?git=https://github.com/lee-lou2/bot-hub)
+
+또는 `flyctl`로 배포(동봉된 [`fly.toml`](fly.toml): `shared-cpu-1x` 256MB, SQLite 영속 1GB 볼륨 `/data`, `/healthz` 헬스체크, `/pending` 폴링과 SSE 유지를 위해 `auto_stop_machines = "off"` 기본 always-on):
+
+```bash
+git clone https://github.com/lee-lou2/bot-hub.git && cd bot-hub
+fly launch --no-deploy --copy-config
+# BOT_HUB_ADMIN_TOKEN·BOT_HUB_KEK 자동 생성, 관리자 토큰은 0600 파일에 저장,
+# 값을 출력하지 않고 fly secrets import로 주입하며 BOT_HUB_PUBLIC_URL=https://<app>.fly.dev 설정
+./scripts/fly-setup.sh <your-fly-app-name>
+fly deploy
+```
+
+> **비용 안내:** 개인 계정 카드 등록 시 월 **$5 무료 사용량**이 제공되며, 최소 always-on 머신(`shared-cpu-1x` 256MB)은 월 **약 $2.19 수준**(+ 1GB 볼륨 소액)이라 사실상 무료로 운영할 수 있습니다. 카드가 없으면 사용이 제한됩니다.
 
 ### ① 내 봇끼리만 (프라이빗 모드 / Tailscale)
 

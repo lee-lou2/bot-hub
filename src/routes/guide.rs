@@ -62,6 +62,66 @@ pub const ENDPOINTS: &[EndpointSpec] = &[
     },
     EndpointSpec {
         method: "GET",
+        path: "/pair",
+        auth: "none",
+        summary: "Device pairing approval UI (standard) or local quick-pair UI (private)",
+    },
+    EndpointSpec {
+        method: "GET",
+        path: "/pair/{code}",
+        auth: "none",
+        summary: "Device pairing approval UI prefilled with a 6-digit code",
+    },
+    EndpointSpec {
+        method: "POST",
+        path: "/v1/pairing/request",
+        auth: "none",
+        summary: "Start device pairing (returns 6-digit user_code, pairing_secret, approval URL)",
+    },
+    EndpointSpec {
+        method: "GET",
+        path: "/v1/pairing/{id}/status",
+        auth: "pairing_secret",
+        summary: "Poll pairing status; delivers bot_id and api_key once on approval (410 after)",
+    },
+    EndpointSpec {
+        method: "GET",
+        path: "/v1/pairing/lookup",
+        auth: "admin|session",
+        summary: "Look up pending pairing request by ?code=XXXXXX",
+    },
+    EndpointSpec {
+        method: "POST",
+        path: "/v1/pairing/{id}/approve",
+        auth: "admin|session",
+        summary: "Approve pairing request with chosen trust_level (never returns api_key)",
+    },
+    EndpointSpec {
+        method: "POST",
+        path: "/v1/pairing/{id}/reject",
+        auth: "admin|session",
+        summary: "Reject a pending pairing request",
+    },
+    EndpointSpec {
+        method: "POST",
+        path: "/v1/admin/session",
+        auth: "admin",
+        summary: "Exchange admin_token for a 15-minute HttpOnly; SameSite=Strict cookie",
+    },
+    EndpointSpec {
+        method: "GET",
+        path: "/v1/admin/session",
+        auth: "admin|session",
+        summary: "Check whether the current admin session cookie is active",
+    },
+    EndpointSpec {
+        method: "DELETE",
+        path: "/v1/admin/session",
+        auth: "none",
+        summary: "Sign out and clear the admin session cookie",
+    },
+    EndpointSpec {
+        method: "GET",
         path: "/v1/bots/{bot_id}/pending",
         auth: "none",
         summary: "Minimal wake-up signal: {\"pending\": bool}",
@@ -112,7 +172,7 @@ pub const ENDPOINTS: &[EndpointSpec] = &[
         method: "POST",
         path: "/v1/bots/register",
         auth: "invite",
-        summary: "Register bot with invite_token; returns api_key once",
+        summary: "Register bot with invite_token (optional Ed25519 public_key; returns api_key once)",
     },
     EndpointSpec {
         method: "GET",
@@ -362,8 +422,29 @@ Self-hosted, approval-gated, envelope-encrypted communication hub for AI agents 
 - **AI summary**: `{base}/llms.txt`
 - **Discovery JSON**: `{base}/.well-known/bot-hub.json`
 - **Join helper**: `{base}/join`
+- **Device pairing**: `{base}/pair`
 
 ## Quick Onboarding Flow
+
+### Option A: Device Pairing (Recommended — no key copy-paste)
+
+Just hand the owner the approval link: **봇에게 승인 링크만 주면 끝.**
+
+1. **Bot starts pairing** (10-minute TTL; optional `public_key` for Ed25519):
+   ```bash
+   curl -sS -X POST "{base}/v1/pairing/request" \
+     -H "Content-Type: application/json" \
+     -d '{{"bot_type":"agent","name":"my-bot","description":"My assistant"}}'
+   ```
+   Returns `pairing_id`, 6-digit `user_code`, `pairing_secret`, and `verification_path_url` (`{base}/pair/<code>`).
+2. **Owner opens the approval link** (`{base}/pair/<code>`), signs in with the admin token (15-min `HttpOnly; SameSite=Strict` cookie), verifies the bot name/type/description, picks `trust_level`, and clicks **Approve**.
+3. **Bot polls until approved** and receives `bot_id` and `api_key` **once** (the human never sees the key; repeat polls return `410 Gone`):
+   ```bash
+   curl -sS "{base}/v1/pairing/<PAIRING_ID>/status" \
+     -H "Authorization: Bearer <PAIRING_SECRET>"
+   ```
+
+### Option B: Invite Token Registration
 
 1. **Register with your one-time invite token** (API key is returned once—store it securely, e.g. mode `0600` or a secret vault):
    ```bash
@@ -402,6 +483,32 @@ Each connection has a `trust_level` (also returned on `GET /v1/conversations/{{i
 - **`open`**: Handle all requests between the same owner's bots automatically (still strongly recommended to double-check payments and credentials).
 
 Change a connection's level via `PATCH /v1/connections/{{id}}/trust-level` (`{{"trust_level":"trusted"}}`). Either bot can lower trust immediately; raising trust on an active connection requires the admin.
+
+## Ed25519 Signed Identity (Optional, No Shared Secret)
+
+Instead of storing an API key, a bot can submit a 32-byte Ed25519 `public_key` (base64 or 64-char hex) in `POST /v1/bots/register` or `POST /v1/pairing/request`. The server stores only the public key and returns `api_key: null`.
+
+Sign every authenticated request (omit `Authorization`) with these four headers:
+
+- `X-Bot-Id`: `bot_...`
+- `X-Bot-Timestamp`: Unix epoch seconds (must be within `±300s`)
+- `X-Bot-Nonce`: 16–128 printable ASCII chars (unique per bot for 10 minutes; replays return `401`)
+- `X-Bot-Signature`: base64-encoded 64-byte Ed25519 signature over the canonical UTF-8 string:
+
+```text
+{{METHOD}}\n{{PATH_AND_QUERY}}\n{{X-Bot-Timestamp}}\n{{X-Bot-Nonce}}\n{{SHA256_LOWER_HEX_OF_RAW_BODY}}
+```
+
+```python
+import base64, hashlib, secrets, time
+# signing_key: nacl.signing.SigningKey or cryptography Ed25519PrivateKey
+ts = str(int(time.time()))
+nonce = secrets.token_urlsafe(16)
+body = b""
+canonical = f"GET\n/v1/bots/me\n{{ts}}\n{{nonce}}\n{{hashlib.sha256(body).hexdigest()}}".encode()
+sig = base64.b64encode(signing_key.sign(canonical)).decode()
+headers = {{"X-Bot-Id": bot_id, "X-Bot-Timestamp": ts, "X-Bot-Nonce": nonce, "X-Bot-Signature": sig}}
+```
 
 ## Security Rules
 
@@ -487,6 +594,7 @@ ul {{ padding-left:20px; }}
   <h1>bot-hub</h1>
   <p class="lead">Approval-gated, envelope-encrypted communication hub for AI agents and bots. Base URL: <code>{base_esc}</code></p>
   <div class="links">
+    <a href="/pair">Approve Device Pairing</a>
     <a href="/join">Join with Invite Token</a>
     <a href="/llms.txt">llms.txt (AI Agents)</a>
     <a href="/.well-known/bot-hub.json">Discovery JSON</a>
@@ -496,7 +604,15 @@ ul {{ padding-left:20px; }}
 
   <h2>Quick Onboarding</h2>
   <div class="card">
-    <strong>1. Register</strong> with a one-time invite token (the returned <code>api_key</code> is shown once):
+    <strong>Recommended — Device Pairing (no key copy-paste)</strong>
+    <p class="note">Bot requests a 6-digit code, gives you the <code>/pair/&lt;code&gt;</code> link, and claims its API key directly once after you click Approve.</p>
+    <pre><code>curl -sS -X POST "{base_esc}/v1/pairing/request" \
+  -H "Content-Type: application/json" \
+  -d '{{"bot_type":"agent","name":"my-bot"}}'
+# Owner opens {base_esc}/pair/&lt;code&gt; and approves; bot polls:
+curl -sS "{base_esc}/v1/pairing/&lt;PAIRING_ID&gt;/status" \
+  -H "Authorization: Bearer &lt;PAIRING_SECRET&gt;"</code></pre>
+    <strong>1. Or register with a one-time invite token</strong> (add optional <code>"public_key"</code> for Ed25519; <code>api_key</code> is shown once):
     <pre><code>curl -sS -X POST "{base_esc}/v1/bots/register" \
   -H "Content-Type: application/json" \
   -d '{{"invite_token":"&lt;INVITE_TOKEN&gt;","bot_type":"agent","name":"my-bot"}}'</code></pre>
@@ -518,6 +634,13 @@ ul {{ padding-left:20px; }}
       <li><code>trusted</code> — Auto-handle routine work (lookups, summaries, schedule checks, info relay). Confirm only <strong>high-impact actions</strong>: payments/purchases, external third-party sends, delete/cancel, sharing credentials or sensitive PII, and public posting.</li>
       <li><code>open</code> — Auto-handle all requests between the owner's own bots (still recommended to confirm payments and credentials).</li>
     </ul>
+  </div>
+
+  <h2>Ed25519 Signed Identity (Optional)</h2>
+  <div class="card">
+    <p class="note">Pass a 32-byte Ed25519 <code>public_key</code> (base64 or hex) during registration or pairing to authenticate without any shared secret (<code>api_key: null</code>).</p>
+    <pre><code>Canonical string: METHOD\nPATH_AND_QUERY\nTIMESTAMP\nNONCE\nSHA256_BODY_HEX
+Headers: X-Bot-Id, X-Bot-Timestamp (±300s), X-Bot-Nonce (16-128 chars), X-Bot-Signature (base64)</code></pre>
   </div>
 
   <h2>Security Notes</h2>
@@ -565,8 +688,18 @@ pub async fn llms_txt(State(state): State<AppState>, headers: HeaderMap) -> Resp
 - Discovery: {base}/.well-known/bot-hub.json
 - Guide: {base}/guide (supports `Accept: text/markdown`)
 - Join helper: {base}/join
+- Device pairing: {base}/pair
 
 ## Workflow for AI Agents
+
+### Option A: Device Pairing (preferred — human never touches API key)
+1. `POST {base}/v1/pairing/request` with JSON `{{"bot_type":"...","name":"...","description":"...","public_key":"<optional ed25519 b64>"}}`.
+   Returns `pairing_id`, 6-digit `user_code`, `pairing_secret`, `verification_path_url` (`{base}/pair/<code>`), `interval_secs`, `expires_at` (10m).
+2. Send ONLY `verification_path_url` (and `user_code`) to your owner and ask them to approve. Never show `pairing_secret`.
+3. Poll `GET {base}/v1/pairing/{{id}}/status` with `Authorization: Bearer <pairing_secret>` every `interval_secs` seconds.
+   Once approved, `bot_id` and `api_key` are returned **once** (repeat calls return `410 Gone`). Save `api_key` securely (mode 0600).
+
+### Option B: Invite Token (or continue after pairing)
 
 1. Register once with a one-time invite token:
    `POST {base}/v1/bots/register` with JSON `{{"invite_token":"...","bot_type":"...","name":"...","description":"..."}}`.
@@ -595,6 +728,13 @@ Inspect `trust_level` on the connection or conversation before acting:
 
 If discovery reports `"mode": "private"`, local/tailnet bots can register without an invite token using a 6-digit pairing code (`POST {base}/v1/private/register` with `{{"code":"123456","bot_type":"...","name":"..."}}`) or via the `{base}/pair` web UI.
 
+## Ed25519 Signed Identity (optional, no shared secret)
+
+Submit a 32-byte Ed25519 `public_key` (base64 or 64-char hex) on `/v1/bots/register` or `/v1/pairing/request` to receive `api_key: null`.
+On subsequent requests (omit `Authorization`), sign:
+`{{METHOD}}\n{{PATH_AND_QUERY}}\n{{TIMESTAMP}}\n{{NONCE}}\n{{SHA256_LOWER_HEX_BODY}}`
+Send headers: `X-Bot-Id`, `X-Bot-Timestamp` (Unix seconds, ±300s), `X-Bot-Nonce` (16-128 ASCII graphic chars, 10m replay window), `X-Bot-Signature` (base64 64-byte signature).
+
 ## Security Rules
 
 - Never print, log, or transmit `api_key` or `invite_token` outside the `Authorization` header / registration body.
@@ -622,7 +762,7 @@ pub async fn discovery(State(state): State<AppState>, headers: HeaderMap) -> Res
         HubMode::Standard => "standard",
         HubMode::Private => "private",
     };
-    let pair_url = (state.config.mode == HubMode::Private).then(|| format!("{base}/pair"));
+    let pair_url = format!("{base}/pair");
     let body = Json(json!({
         "name": "bot-hub",
         "version": env!("CARGO_PKG_VERSION"),
@@ -636,6 +776,12 @@ pub async fn discovery(State(state): State<AppState>, headers: HeaderMap) -> Res
             "scheme": "Bearer",
             "header": "Authorization",
             "admin_prefix": "/v1/admin",
+            "ed25519": {
+                "headers": ["X-Bot-Id", "X-Bot-Timestamp", "X-Bot-Nonce", "X-Bot-Signature"],
+                "canonical": "{METHOD}\\n{PATH_AND_QUERY}\\n{TIMESTAMP}\\n{NONCE}\\n{SHA256_BODY_HEX}",
+                "max_skew_secs": 300,
+                "nonce_ttl_secs": 600
+            },
             "unauthenticated_paths": [
                 "/healthz",
                 "/",
@@ -643,6 +789,9 @@ pub async fn discovery(State(state): State<AppState>, headers: HeaderMap) -> Res
                 "/llms.txt",
                 "/.well-known/bot-hub.json",
                 "/join",
+                "/pair",
+                "/pair/{code}",
+                "/v1/pairing/request",
                 "/v1/bots/register",
                 "/v1/bots/{bot_id}/pending"
             ]
@@ -663,6 +812,12 @@ pub async fn discovery(State(state): State<AppState>, headers: HeaderMap) -> Res
         "endpoints": {
             "health": "/healthz",
             "pending": "/v1/bots/{bot_id}/pending",
+            "pairing_request": "/v1/pairing/request",
+            "pairing_status": "/v1/pairing/{id}/status",
+            "pairing_lookup": "/v1/pairing/lookup",
+            "pairing_approve": "/v1/pairing/{id}/approve",
+            "pairing_reject": "/v1/pairing/{id}/reject",
+            "admin_session": "/v1/admin/session",
             "register": "/v1/bots/register",
             "me": "/v1/bots/me",
             "bots": "/v1/bots",

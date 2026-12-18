@@ -14,12 +14,13 @@ use crate::{
         canonical_pair, is_expired, now_rfc3339, trust_rank, ApiKeyMeta, AuditLogRecord,
         AuthenticatedKey, BotDirectoryEntry, BotRecord, ConnectionRecord, ConversationMemberView,
         ConversationRecord, ConversationView, InboxEventRecord, InviteRecord, NewAuditLog,
-        StoredMessage, TRUST_STRICT,
+        PairingRequestRecord, StoredMessage, TRUST_STRICT,
     },
     store::{
-        ApproveOutcome, CreateApiKeyInput, CreateConnectionInput, CreateInviteInput,
-        DisableBotOutcome, InsertMessageInput, InsertMessageOutcome, RegisterBotDirectInput,
-        RegisterBotInput, Store, UpdateBotProfileInput,
+        ApproveOutcome, ClaimPairingOutcome, CreateApiKeyInput, CreateConnectionInput,
+        CreateInviteInput, CreatePairingRequestInput, DisableBotOutcome, InsertMessageInput,
+        InsertMessageOutcome, RegisterBotDirectInput, RegisterBotInput, Store,
+        UpdateBotProfileInput,
     },
 };
 
@@ -59,6 +60,7 @@ impl SqliteStore {
                 "default_trust_level",
                 "TEXT NOT NULL DEFAULT 'strict'",
             )?;
+            ensure_column(&tx, "bots", "public_key", "TEXT")?;
             ensure_column(
                 &tx,
                 "connections",
@@ -150,10 +152,30 @@ fn row_bot(row: &Row<'_>) -> rusqlite::Result<BotRecord> {
         bot_type: row.get(1)?,
         name: row.get(2)?,
         description: row.get(3)?,
-        status: row.get(4)?,
-        default_trust_level: row.get(5)?,
-        created_at: row.get(6)?,
-        disabled_at: row.get(7)?,
+        public_key: row.get(4)?,
+        status: row.get(5)?,
+        default_trust_level: row.get(6)?,
+        created_at: row.get(7)?,
+        disabled_at: row.get(8)?,
+    })
+}
+
+fn row_pairing(row: &Row<'_>) -> rusqlite::Result<PairingRequestRecord> {
+    Ok(PairingRequestRecord {
+        id: row.get(0)?,
+        user_code: row.get(1)?,
+        secret_hash: row.get(2)?,
+        bot_type: row.get(3)?,
+        name: row.get(4)?,
+        description: row.get(5)?,
+        public_key: row.get(6)?,
+        status: row.get(7)?,
+        trust_level: row.get(8)?,
+        approved_bot_id: row.get(9)?,
+        expires_at: row.get(10)?,
+        resolved_at: row.get(11)?,
+        resolved_by: row.get(12)?,
+        created_at: row.get(13)?,
     })
 }
 
@@ -214,7 +236,8 @@ fn row_message(row: &Row<'_>) -> rusqlite::Result<StoredMessage> {
 }
 
 const SELECT_INVITE: &str = "SELECT id, bound_bot_type, bound_name, default_trust_level, created_by, expires_at, used_at, used_by_bot_id, revoked_at, created_at FROM invites";
-const SELECT_BOT: &str = "SELECT id, bot_type, name, description, status, default_trust_level, created_at, disabled_at FROM bots";
+const SELECT_BOT: &str = "SELECT id, bot_type, name, description, public_key, status, default_trust_level, created_at, disabled_at FROM bots";
+const SELECT_PAIRING: &str = "SELECT id, user_code, secret_hash, bot_type, name, description, public_key, status, trust_level, approved_bot_id, expires_at, resolved_at, resolved_by, created_at FROM pairing_requests";
 const SELECT_CONNECTION: &str = "SELECT id, bot_a_id, bot_b_id, requested_by_type, requested_by_id, purpose, scopes, trust_level, status, approved_a_at, approved_b_at, conversation_id, expires_at, resolved_at, resolved_by, created_at, updated_at FROM connections";
 const SELECT_CONVERSATION: &str = "SELECT id, kind, connection_id, title, status, encryption_scheme, kek_id, wrapped_dek, dek_nonce, created_at, updated_at FROM conversations";
 const SELECT_MESSAGE: &str = "SELECT seq, id, conversation_id, sender_bot_id, reply_to, idempotency_key, encryption_scheme, key_id, nonce, ciphertext, aad_version, created_at FROM messages";
@@ -493,13 +516,14 @@ impl Store for SqliteStore {
                 .unwrap_or(TRUST_STRICT);
             let now = now_rfc3339();
             tx.execute(
-                "INSERT INTO bots (id, bot_type, name, description, status, default_trust_level, created_at)
-                 VALUES (?1, ?2, ?3, ?4, 'active', ?5, ?6)",
+                "INSERT INTO bots (id, bot_type, name, description, public_key, status, default_trust_level, created_at)
+                 VALUES (?1, ?2, ?3, ?4, ?5, 'active', ?6, ?7)",
                 params![
                     input.bot_id,
                     input.bot_type,
                     input.name,
                     input.description,
+                    input.public_key,
                     default_trust,
                     now
                 ],
@@ -516,21 +540,23 @@ impl Store for SqliteStore {
                 other => db_err(other),
             })?;
 
-            let scopes_json = serde_json::to_string(&input.scopes)
-                .map_err(|e| AppError::internal(format!("failed to serialize scopes: {e}")))?;
-            tx.execute(
-                "INSERT INTO api_keys (id, bot_id, key_prefix, key_hash, scopes, created_at)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
-                params![
-                    input.key_id,
-                    input.bot_id,
-                    input.key_prefix,
-                    input.key_hash,
-                    scopes_json,
-                    now
-                ],
-            )
-            .map_err(db_err)?;
+            if input.issue_api_key {
+                let scopes_json = serde_json::to_string(&input.scopes)
+                    .map_err(|e| AppError::internal(format!("failed to serialize scopes: {e}")))?;
+                tx.execute(
+                    "INSERT INTO api_keys (id, bot_id, key_prefix, key_hash, scopes, created_at)
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+                    params![
+                        input.key_id,
+                        input.bot_id,
+                        input.key_prefix,
+                        input.key_hash,
+                        scopes_json,
+                        now
+                    ],
+                )
+                .map_err(db_err)?;
+            }
 
             let changed = tx
                 .execute(
@@ -890,7 +916,7 @@ impl Store for SqliteStore {
         self.with_conn(move |conn| {
             conn.query_row(
                 "SELECT k.id, k.scopes, k.expires_at, k.revoked_at,
-                        b.id, b.bot_type, b.name, b.description, b.status, b.default_trust_level, b.created_at, b.disabled_at
+                        b.id, b.bot_type, b.name, b.description, b.public_key, b.status, b.default_trust_level, b.created_at, b.disabled_at
                  FROM api_keys k
                  JOIN bots b ON b.id = k.bot_id
                  WHERE k.key_hash = ?1",
@@ -907,10 +933,11 @@ impl Store for SqliteStore {
                             bot_type: row.get(5)?,
                             name: row.get(6)?,
                             description: row.get(7)?,
-                            status: row.get(8)?,
-                            default_trust_level: row.get(9)?,
-                            created_at: row.get(10)?,
-                            disabled_at: row.get(11)?,
+                            public_key: row.get(8)?,
+                            status: row.get(9)?,
+                            default_trust_level: row.get(10)?,
+                            created_at: row.get(11)?,
+                            disabled_at: row.get(12)?,
                         },
                     })
                 },
@@ -1942,6 +1969,383 @@ impl Store for SqliteStore {
                 .collect::<Result<Vec<_>, _>>()
                 .map_err(db_err)?;
             Ok(rows)
+        })
+        .await
+    }
+
+    async fn create_pairing_request(
+        &self,
+        input: CreatePairingRequestInput,
+    ) -> AppResult<PairingRequestRecord> {
+        self.with_conn(move |conn| {
+            let tx = conn
+                .transaction_with_behavior(TransactionBehavior::Immediate)
+                .map_err(db_err)?;
+            let now = now_rfc3339();
+            // Prune expired pending requests so user_code can be cleanly reused later.
+            tx.execute(
+                "UPDATE pairing_requests SET status = 'expired', resolved_at = ?1, resolved_by = 'system'
+                 WHERE status = 'pending' AND expires_at <= ?1",
+                params![now],
+            )
+            .map_err(db_err)?;
+            let dup: Option<String> = tx
+                .query_row(
+                    "SELECT id FROM bots WHERE bot_type = ?1 AND name = ?2 LIMIT 1",
+                    params![input.bot_type, input.name],
+                    |r| r.get(0),
+                )
+                .optional()
+                .map_err(db_err)?;
+            if dup.is_some() {
+                return Err(AppError::conflict(
+                    "bot_already_exists",
+                    "a bot with the same bot_type and name already exists",
+                ));
+            }
+            // Retry-safe: if user_code collided with an old expired/claimed row, rename old code or rely on caller;
+            // we delete finished/expired rows older than 1 day if matching user_code.
+            tx.execute(
+                "DELETE FROM pairing_requests WHERE user_code = ?1 AND status IN ('expired', 'rejected', 'claimed')",
+                params![input.user_code],
+            )
+            .map_err(db_err)?;
+            tx.execute(
+                "INSERT INTO pairing_requests (id, user_code, secret_hash, bot_type, name, description, public_key, status, expires_at, created_at)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, 'pending', ?8, ?9)",
+                params![
+                    input.id,
+                    input.user_code,
+                    input.secret_hash,
+                    input.bot_type,
+                    input.name,
+                    input.description,
+                    input.public_key,
+                    input.expires_at,
+                    now
+                ],
+            )
+            .map_err(|e| match e {
+                rusqlite::Error::SqliteFailure(fe, _)
+                    if fe.code == rusqlite::ErrorCode::ConstraintViolation =>
+                {
+                    AppError::conflict("code_collision", "pairing code collision; retry")
+                }
+                other => db_err(other),
+            })?;
+            let rec = tx
+                .query_row(
+                    &format!("{SELECT_PAIRING} WHERE id = ?1"),
+                    params![input.id],
+                    row_pairing,
+                )
+                .map_err(db_err)?;
+            tx.commit().map_err(db_err)?;
+            Ok(rec)
+        })
+        .await
+    }
+
+    async fn get_pairing_request(&self, id: &str) -> AppResult<Option<PairingRequestRecord>> {
+        let id = id.to_string();
+        self.with_conn(move |conn| {
+            let rec = conn
+                .query_row(
+                    &format!("{SELECT_PAIRING} WHERE id = ?1"),
+                    params![id],
+                    row_pairing,
+                )
+                .optional()
+                .map_err(db_err)?;
+            if let Some(mut r) = rec {
+                if r.status == "pending" && is_expired(&r.expires_at) {
+                    let now = now_rfc3339();
+                    let _ = conn.execute(
+                        "UPDATE pairing_requests SET status = 'expired', resolved_at = ?1, resolved_by = 'system' WHERE id = ?2 AND status = 'pending'",
+                        params![now, r.id],
+                    );
+                    r.status = "expired".to_string();
+                    r.resolved_at = Some(now);
+                    r.resolved_by = Some("system".to_string());
+                }
+                return Ok(Some(r));
+            }
+            Ok(None)
+        })
+        .await
+    }
+
+    async fn find_pairing_by_code(
+        &self,
+        user_code: &str,
+    ) -> AppResult<Option<PairingRequestRecord>> {
+        let code = user_code.trim().to_string();
+        self.with_conn(move |conn| {
+            let rec = conn
+                .query_row(
+                    &format!("{SELECT_PAIRING} WHERE user_code = ?1"),
+                    params![code],
+                    row_pairing,
+                )
+                .optional()
+                .map_err(db_err)?;
+            if let Some(mut r) = rec {
+                if r.status == "pending" && is_expired(&r.expires_at) {
+                    let now = now_rfc3339();
+                    let _ = conn.execute(
+                        "UPDATE pairing_requests SET status = 'expired', resolved_at = ?1, resolved_by = 'system' WHERE id = ?2 AND status = 'pending'",
+                        params![now, r.id],
+                    );
+                    r.status = "expired".to_string();
+                    r.resolved_at = Some(now);
+                    r.resolved_by = Some("system".to_string());
+                }
+                return Ok(Some(r));
+            }
+            Ok(None)
+        })
+        .await
+    }
+
+    async fn approve_pairing_request(
+        &self,
+        id: &str,
+        bot_id: &str,
+        trust_level: &str,
+        actor: &str,
+    ) -> AppResult<(PairingRequestRecord, BotRecord)> {
+        let id = id.to_string();
+        let bot_id = bot_id.to_string();
+        let trust_level = trust_level.to_string();
+        let actor = actor.to_string();
+        self.with_conn(move |conn| {
+            let tx = conn
+                .transaction_with_behavior(TransactionBehavior::Immediate)
+                .map_err(db_err)?;
+            let mut rec = tx
+                .query_row(
+                    &format!("{SELECT_PAIRING} WHERE id = ?1"),
+                    params![id],
+                    row_pairing,
+                )
+                .optional()
+                .map_err(db_err)?
+                .ok_or_else(|| {
+                    AppError::not_found("pairing_not_found", "pairing request not found")
+                })?;
+            let now = now_rfc3339();
+            if rec.status == "pending" && is_expired(&rec.expires_at) {
+                tx.execute(
+                    "UPDATE pairing_requests SET status = 'expired', resolved_at = ?1, resolved_by = 'system' WHERE id = ?2",
+                    params![now, rec.id],
+                )
+                .map_err(db_err)?;
+                tx.commit().map_err(db_err)?;
+                return Err(AppError::conflict(
+                    "pairing_expired",
+                    "pairing request has expired",
+                ));
+            }
+            if rec.status != "pending" {
+                return Err(AppError::conflict(
+                    "invalid_pairing_state",
+                    format!("cannot approve pairing in status '{}'", rec.status),
+                ));
+            }
+            let dup: Option<String> = tx
+                .query_row(
+                    "SELECT id FROM bots WHERE bot_type = ?1 AND name = ?2 LIMIT 1",
+                    params![rec.bot_type, rec.name],
+                    |r| r.get(0),
+                )
+                .optional()
+                .map_err(db_err)?;
+            if dup.is_some() {
+                return Err(AppError::conflict(
+                    "bot_already_exists",
+                    "a bot with the same bot_type and name already exists",
+                ));
+            }
+            tx.execute(
+                "INSERT INTO bots (id, bot_type, name, description, public_key, status, default_trust_level, created_at)
+                 VALUES (?1, ?2, ?3, ?4, ?5, 'active', ?6, ?7)",
+                params![
+                    bot_id,
+                    rec.bot_type,
+                    rec.name,
+                    rec.description,
+                    rec.public_key,
+                    trust_level,
+                    now
+                ],
+            )
+            .map_err(db_err)?;
+            tx.execute(
+                "UPDATE pairing_requests
+                 SET status = 'approved', trust_level = ?1, approved_bot_id = ?2, resolved_at = ?3, resolved_by = ?4
+                 WHERE id = ?5 AND status = 'pending'",
+                params![trust_level, bot_id, now, actor, rec.id],
+            )
+            .map_err(db_err)?;
+            rec.status = "approved".to_string();
+            rec.trust_level = Some(trust_level);
+            rec.approved_bot_id = Some(bot_id.clone());
+            rec.resolved_at = Some(now);
+            rec.resolved_by = Some(actor);
+            let bot = tx
+                .query_row(
+                    &format!("{SELECT_BOT} WHERE id = ?1"),
+                    params![bot_id],
+                    row_bot,
+                )
+                .map_err(db_err)?;
+            tx.commit().map_err(db_err)?;
+            Ok((rec, bot))
+        })
+        .await
+    }
+
+    async fn reject_pairing_request(
+        &self,
+        id: &str,
+        actor: &str,
+    ) -> AppResult<PairingRequestRecord> {
+        let id = id.to_string();
+        let actor = actor.to_string();
+        self.with_conn(move |conn| {
+            let tx = conn
+                .transaction_with_behavior(TransactionBehavior::Immediate)
+                .map_err(db_err)?;
+            let mut rec = tx
+                .query_row(
+                    &format!("{SELECT_PAIRING} WHERE id = ?1"),
+                    params![id],
+                    row_pairing,
+                )
+                .optional()
+                .map_err(db_err)?
+                .ok_or_else(|| {
+                    AppError::not_found("pairing_not_found", "pairing request not found")
+                })?;
+            let now = now_rfc3339();
+            if rec.status == "pending" && is_expired(&rec.expires_at) {
+                tx.execute(
+                    "UPDATE pairing_requests SET status = 'expired', resolved_at = ?1, resolved_by = 'system' WHERE id = ?2",
+                    params![now, rec.id],
+                )
+                .map_err(db_err)?;
+                tx.commit().map_err(db_err)?;
+                return Err(AppError::conflict(
+                    "pairing_expired",
+                    "pairing request has expired",
+                ));
+            }
+            if rec.status != "pending" {
+                return Err(AppError::conflict(
+                    "invalid_pairing_state",
+                    format!("cannot reject pairing in status '{}'", rec.status),
+                ));
+            }
+            tx.execute(
+                "UPDATE pairing_requests SET status = 'rejected', resolved_at = ?1, resolved_by = ?2 WHERE id = ?3",
+                params![now, actor, rec.id],
+            )
+            .map_err(db_err)?;
+            rec.status = "rejected".to_string();
+            rec.resolved_at = Some(now);
+            rec.resolved_by = Some(actor);
+            tx.commit().map_err(db_err)?;
+            Ok(rec)
+        })
+        .await
+    }
+
+    async fn claim_pairing_request(
+        &self,
+        id: &str,
+        key_id: &str,
+        key_prefix: &str,
+        key_hash: &str,
+        scopes: &[String],
+    ) -> AppResult<ClaimPairingOutcome> {
+        let id = id.to_string();
+        let key_id = key_id.to_string();
+        let key_prefix = key_prefix.to_string();
+        let key_hash = key_hash.to_string();
+        let scopes = scopes.to_vec();
+        self.with_conn(move |conn| {
+            let tx = conn
+                .transaction_with_behavior(TransactionBehavior::Immediate)
+                .map_err(db_err)?;
+            let mut rec = tx
+                .query_row(
+                    &format!("{SELECT_PAIRING} WHERE id = ?1"),
+                    params![id],
+                    row_pairing,
+                )
+                .optional()
+                .map_err(db_err)?
+                .ok_or_else(|| {
+                    AppError::not_found("pairing_not_found", "pairing request not found")
+                })?;
+            if rec.status == "claimed" {
+                return Err(AppError::Api {
+                    status: axum::http::StatusCode::GONE,
+                    code: "pairing_already_claimed",
+                    message: "pairing credentials were already delivered once".to_string(),
+                });
+            }
+            if rec.status != "approved" {
+                return Err(AppError::conflict(
+                    "invalid_pairing_state",
+                    format!("pairing is in status '{}'", rec.status),
+                ));
+            }
+            let bot_id = rec
+                .approved_bot_id
+                .clone()
+                .ok_or_else(|| AppError::internal("approved pairing missing bot_id"))?;
+            let changed = tx
+                .execute(
+                    "UPDATE pairing_requests SET status = 'claimed' WHERE id = ?1 AND status = 'approved'",
+                    params![rec.id],
+                )
+                .map_err(db_err)?;
+            if changed != 1 {
+                return Err(AppError::Api {
+                    status: axum::http::StatusCode::GONE,
+                    code: "pairing_already_claimed",
+                    message: "pairing credentials were already delivered once".to_string(),
+                });
+            }
+            let bot = tx
+                .query_row(
+                    &format!("{SELECT_BOT} WHERE id = ?1"),
+                    params![bot_id],
+                    row_bot,
+                )
+                .map_err(db_err)?;
+            let issued_key_id = if bot.public_key.is_none() {
+                let now = now_rfc3339();
+                let scopes_json = serde_json::to_string(&scopes)
+                    .map_err(|e| AppError::internal(format!("failed to serialize scopes: {e}")))?;
+                tx.execute(
+                    "INSERT INTO api_keys (id, bot_id, key_prefix, key_hash, scopes, created_at)
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+                    params![key_id, bot.id, key_prefix, key_hash, scopes_json, now],
+                )
+                .map_err(db_err)?;
+                Some(key_id)
+            } else {
+                None
+            };
+            rec.status = "claimed".to_string();
+            tx.commit().map_err(db_err)?;
+            Ok(ClaimPairingOutcome {
+                pairing: rec,
+                bot,
+                key_id: issued_key_id,
+            })
         })
         .await
     }

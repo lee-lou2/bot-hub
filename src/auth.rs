@@ -4,22 +4,37 @@
 use std::net::{IpAddr, SocketAddr};
 
 use axum::{
+    body::{to_bytes, Body},
     extract::{ConnectInfo, FromRequestParts, Request},
-    http::{header, request::Parts, HeaderMap},
+    http::{header, request::Parts, HeaderMap, Method},
     middleware::Next,
     response::Response,
 };
 
 use crate::{
-    crypto::{constant_time_eq_sha256, sha256_hex},
+    crypto::{constant_time_eq_sha256, sha256_bytes_hex, sha256_hex, verify_ed25519_signature},
     error::{AppError, AppResult},
     models::{is_expired, BotRecord, DEFAULT_BOT_SCOPE},
     state::AppState,
 };
 
+pub const ADMIN_SESSION_COOKIE: &str = "bot_hub_admin_session";
+const ED25519_MAX_SKEW_SECS: i64 = 300;
+
 /// Authenticated administrator principal validated against `BOT_HUB_ADMIN_TOKEN`.
 #[derive(Debug, Clone)]
 pub struct AdminAuth;
+
+/// Authenticated administrator via Bearer token OR short-lived browser session cookie
+/// (mutating cookie requests must also include `X-Bot-Hub-Action: 1` for CSRF protection).
+#[derive(Debug, Clone)]
+pub struct AdminOrSessionAuth {
+    pub actor: String,
+}
+
+/// Verified Ed25519 bot identity attached by [`ed25519_auth_middleware`].
+#[derive(Debug, Clone)]
+pub struct VerifiedBotSignature(pub BotRecord);
 
 /// Authenticated bot principal extracted from an active, unexpired API key.
 #[derive(Debug, Clone)]
@@ -84,7 +99,90 @@ impl FromRequestParts<AppState> for AdminAuth {
     }
 }
 
+pub fn extract_cookie(headers: &HeaderMap, name: &str) -> Option<String> {
+    for hdr in headers.get_all(header::COOKIE) {
+        let Ok(raw) = hdr.to_str() else {
+            continue;
+        };
+        for pair in raw.split(';') {
+            let Some((k, v)) = pair.split_once('=') else {
+                continue;
+            };
+            if k.trim() == name {
+                let val = v.trim();
+                if !val.is_empty() {
+                    return Some(val.to_string());
+                }
+            }
+        }
+    }
+    None
+}
+
+impl FromRequestParts<AppState> for AdminOrSessionAuth {
+    type Rejection = AppError;
+
+    async fn from_request_parts(
+        parts: &mut Parts,
+        state: &AppState,
+    ) -> Result<Self, Self::Rejection> {
+        if let Some(token) = extract_bearer(&parts.headers) {
+            if constant_time_eq_sha256(token, &state.config.admin_token) {
+                return Ok(AdminOrSessionAuth {
+                    actor: "admin:bearer".to_string(),
+                });
+            }
+            return Err(AppError::unauthorized(
+                "invalid_admin_token",
+                "invalid admin token",
+            ));
+        }
+        if let Some(raw_session) = extract_cookie(&parts.headers, ADMIN_SESSION_COOKIE) {
+            if state.admin_sessions.validate(&sha256_hex(&raw_session)) {
+                let is_mutating = matches!(
+                    parts.method,
+                    Method::POST | Method::PUT | Method::PATCH | Method::DELETE
+                );
+                if is_mutating {
+                    let has_csrf = parts
+                        .headers
+                        .get("x-bot-hub-action")
+                        .and_then(|v| v.to_str().ok())
+                        .map(|v| v.trim() == "1")
+                        .unwrap_or(false);
+                    if !has_csrf {
+                        return Err(AppError::forbidden(
+                            "missing_csrf_header",
+                            "include header 'X-Bot-Hub-Action: 1' for session-authenticated actions",
+                        ));
+                    }
+                }
+                return Ok(AdminOrSessionAuth {
+                    actor: "admin:session".to_string(),
+                });
+            }
+        }
+        Err(AppError::unauthorized(
+            "missing_admin_auth",
+            "admin Bearer token or active admin session cookie is required",
+        ))
+    }
+}
+
 async fn authenticate_bot(parts: &Parts, state: &AppState) -> AppResult<BotAuth> {
+    if let Some(verified) = parts.extensions.get::<VerifiedBotSignature>() {
+        if verified.0.status != "active" {
+            return Err(AppError::forbidden(
+                "bot_disabled",
+                "bot account is disabled",
+            ));
+        }
+        return Ok(BotAuth {
+            bot: verified.0.clone(),
+            key_id: "ed25519".to_string(),
+            scopes: vec![DEFAULT_BOT_SCOPE.to_string()],
+        });
+    }
     let token = extract_bearer(&parts.headers)
         .ok_or_else(|| AppError::unauthorized("missing_token", "missing Bearer token"))?;
     let hash = sha256_hex(token);
@@ -139,10 +237,10 @@ impl FromRequestParts<AppState> for CallerAuth {
         parts: &mut Parts,
         state: &AppState,
     ) -> Result<Self, Self::Rejection> {
-        let token = extract_bearer(&parts.headers)
-            .ok_or_else(|| AppError::unauthorized("missing_token", "missing Bearer token"))?;
-        if constant_time_eq_sha256(token, &state.config.admin_token) {
-            return Ok(CallerAuth::Admin);
+        if let Some(token) = extract_bearer(&parts.headers) {
+            if constant_time_eq_sha256(token, &state.config.admin_token) {
+                return Ok(CallerAuth::Admin);
+            }
         }
         Ok(CallerAuth::Bot(Box::new(
             authenticate_bot(parts, state).await?,
@@ -222,7 +320,131 @@ pub async fn rate_limit_middleware(
             format!("key:{}", &sha256_hex(tok)[..16])
         };
         state.rate_limiter.check(&principal_key)?;
+    } else if let Some(bot_id) = req
+        .headers()
+        .get("x-bot-id")
+        .and_then(|v| v.to_str().ok())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        state
+            .rate_limiter
+            .check(&format!("sig:{}", &sha256_hex(bot_id)[..16]))?;
     }
 
     Ok(next.run(req).await)
+}
+
+fn read_header(headers: &HeaderMap, name: &'static str) -> Option<String> {
+    headers
+        .get(name)
+        .and_then(|v| v.to_str().ok())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+}
+
+/// Verifies optional Ed25519 request signatures when `Authorization` is absent and
+/// `X-Bot-Id` + `X-Bot-Signature` are provided.
+///
+/// Canonical string signed with Ed25519:
+/// `"{METHOD}\n{PATH_AND_QUERY}\n{TIMESTAMP}\n{NONCE}\n{SHA256_BODY_HEX}"`
+pub async fn ed25519_auth_middleware(
+    axum::extract::State(state): axum::extract::State<AppState>,
+    req: Request,
+    next: Next,
+) -> Result<Response, AppError> {
+    if req.headers().contains_key(header::AUTHORIZATION) {
+        return Ok(next.run(req).await);
+    }
+    let has_id = req.headers().contains_key("x-bot-id");
+    let has_sig = req.headers().contains_key("x-bot-signature");
+    if !has_id && !has_sig {
+        return Ok(next.run(req).await);
+    }
+    let (mut parts, body) = req.into_parts();
+    let bot_id = read_header(&parts.headers, "x-bot-id")
+        .ok_or_else(|| AppError::unauthorized("missing_signature_header", "missing X-Bot-Id"))?;
+    let signature = read_header(&parts.headers, "x-bot-signature").ok_or_else(|| {
+        AppError::unauthorized("missing_signature_header", "missing X-Bot-Signature")
+    })?;
+    let ts_raw = read_header(&parts.headers, "x-bot-timestamp").ok_or_else(|| {
+        AppError::unauthorized("missing_signature_header", "missing X-Bot-Timestamp")
+    })?;
+    let nonce = read_header(&parts.headers, "x-bot-nonce")
+        .ok_or_else(|| AppError::unauthorized("missing_signature_header", "missing X-Bot-Nonce"))?;
+
+    let ts: i64 = ts_raw.parse().map_err(|_| {
+        AppError::unauthorized(
+            "invalid_timestamp",
+            "X-Bot-Timestamp must be Unix epoch seconds",
+        )
+    })?;
+    let now = chrono::Utc::now().timestamp();
+    if (now - ts).abs() > ED25519_MAX_SKEW_SECS {
+        return Err(AppError::unauthorized(
+            "timestamp_out_of_range",
+            "X-Bot-Timestamp is outside the allowed +/- 300s window",
+        ));
+    }
+    if !(16..=128).contains(&nonce.len()) || !nonce.bytes().all(|b| b.is_ascii_graphic()) {
+        return Err(AppError::unauthorized(
+            "invalid_nonce",
+            "X-Bot-Nonce must be 16..=128 printable ASCII characters",
+        ));
+    }
+
+    let bytes = to_bytes(body, state.config.max_body_bytes)
+        .await
+        .map_err(|_| AppError::payload_too_large("request body exceeds maximum allowed size"))?;
+
+    let bot = state
+        .store
+        .get_bot(&bot_id)
+        .await?
+        .ok_or_else(|| AppError::unauthorized("invalid_signature", "invalid bot signature"))?;
+    let Some(ref public_key) = bot.public_key else {
+        return Err(AppError::unauthorized(
+            "no_public_key",
+            "bot does not have an Ed25519 public key registered",
+        ));
+    };
+
+    let path_and_query = parts
+        .uri
+        .path_and_query()
+        .map(|pq| pq.as_str())
+        .unwrap_or_else(|| parts.uri.path());
+    let body_hash = sha256_bytes_hex(&bytes);
+    let canonical = format!(
+        "{}\n{}\n{}\n{}\n{}",
+        parts.method.as_str(),
+        path_and_query,
+        ts_raw,
+        nonce,
+        body_hash
+    );
+
+    if !verify_ed25519_signature(public_key, canonical.as_bytes(), &signature) {
+        return Err(AppError::unauthorized(
+            "invalid_signature",
+            "invalid Ed25519 request signature",
+        ));
+    }
+    if bot.status != "active" {
+        return Err(AppError::forbidden(
+            "bot_disabled",
+            "bot account is disabled",
+        ));
+    }
+    if !state.nonces.check_and_insert(format!("{bot_id}:{nonce}")) {
+        return Err(AppError::unauthorized(
+            "replay_detected",
+            "X-Bot-Nonce has already been used",
+        ));
+    }
+
+    parts.extensions.insert(VerifiedBotSignature(bot));
+    let rebuilt = Request::from_parts(parts, Body::from(bytes));
+    Ok(next.run(rebuilt).await)
 }

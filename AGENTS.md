@@ -12,7 +12,7 @@ cargo fmt
 # Lint (warnings are errors in CI)
 cargo clippy --all-targets -- -D warnings
 
-# Integration tests (19 tests using temp SQLite + ephemeral TCP port)
+# Integration tests (using temp SQLite + ephemeral TCP port)
 cargo test
 
 # Build release binary
@@ -29,8 +29,8 @@ src/
 ├── main.rs            # Entrypoint, non-loopback warning, ConnectInfo serving, graceful shutdown
 ├── lib.rs             # build_app(): opens SqliteStore and wires AppState + Router
 ├── config.rs          # Env parsing (from_lookup for deterministic tests), dev-init, 0700/0600 perms
-├── crypto.rs          # AES-256-GCM envelope encryption (KEK -> DEK -> message), SHA-256, tokens
-├── auth.rs            # AdminAuth, BotAuth, CallerAuth(Box<BotAuth>), IP+principal rate limit
+├── crypto.rs          # AES-256-GCM envelope encryption (KEK -> DEK -> message), SHA-256, tokens, Ed25519
+├── auth.rs            # AdminAuth, AdminOrSessionAuth, BotAuth, CallerAuth, Ed25519 middleware, rate limit
 ├── ratelimit.rs       # In-memory token-bucket rate limiter
 ├── events.rs          # In-memory per-conversation broadcast bus for SSE
 ├── models.rs          # Domain records, API views, scope constants, validators
@@ -50,7 +50,8 @@ src/
     ├── conversations.rs # List/get conversations, ack (clamped to max seq)
     ├── messages.rs    # Send (idempotency), list (cursor), SSE events stream
     ├── inbox.rs       # Unified polling (decrypts message.created on read if scope allows)
-    └── private.rs     # /pair UI & /v1/private/* (404 in standard mode; local/tailnet only)
+    ├── pairing.rs     # Device pairing (/v1/pairing/*, /v1/admin/session, /pair approval UI)
+    └── private.rs     # Private-mode /pair UI & /v1/private/* (404 in standard mode; local/tailnet only)
 tests/
 └── integration.rs     # End-to-end HTTP + SSE + SQLite plaintext inspection tests
 ```

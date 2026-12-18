@@ -17,6 +17,7 @@ CREATE TABLE IF NOT EXISTS bots (
     bot_type TEXT NOT NULL,
     name TEXT NOT NULL,
     description TEXT,
+    public_key TEXT,
     status TEXT NOT NULL,
     default_trust_level TEXT NOT NULL DEFAULT 'strict',
     created_at TEXT NOT NULL,
@@ -127,6 +128,25 @@ CREATE TABLE IF NOT EXISTS inbox_events (
 );
 
 CREATE INDEX IF NOT EXISTS idx_inbox_recipient_seq ON inbox_events(recipient_bot_id, seq);
+
+CREATE TABLE IF NOT EXISTS pairing_requests (
+    id TEXT PRIMARY KEY,
+    user_code TEXT NOT NULL UNIQUE,
+    secret_hash TEXT NOT NULL,
+    bot_type TEXT NOT NULL,
+    name TEXT NOT NULL,
+    description TEXT,
+    public_key TEXT,
+    status TEXT NOT NULL,
+    trust_level TEXT,
+    approved_bot_id TEXT,
+    expires_at TEXT NOT NULL,
+    resolved_at TEXT,
+    resolved_by TEXT,
+    created_at TEXT NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_pairing_status ON pairing_requests(status);
 
 CREATE TABLE IF NOT EXISTS audit_logs (
     seq INTEGER PRIMARY KEY AUTOINCREMENT,

@@ -9,6 +9,7 @@ pub mod guide;
 pub mod health;
 pub mod inbox;
 pub mod messages;
+pub mod pairing;
 pub mod private;
 
 use axum::{
@@ -23,13 +24,23 @@ use serde_json::json;
 use tower_http::trace::{DefaultMakeSpan, DefaultOnResponse, TraceLayer};
 use tracing::Level;
 
-use crate::{auth::rate_limit_middleware, error::AppError, state::AppState};
+use crate::{
+    auth::{ed25519_auth_middleware, rate_limit_middleware},
+    error::AppError,
+    state::AppState,
+};
 
 pub fn build_router(state: AppState) -> Router {
     let max_body = state.config.max_body_bytes;
 
     let api = Router::new()
         // Admin
+        .route(
+            "/admin/session",
+            post(pairing::create_admin_session)
+                .get(pairing::check_admin_session)
+                .delete(pairing::delete_admin_session),
+        )
         .route(
             "/admin/invites",
             post(admin::create_invite).get(admin::list_invites),
@@ -80,6 +91,12 @@ pub fn build_router(state: AppState) -> Router {
             "/connections/{id}/trust-level",
             patch(connections::update_trust_level),
         )
+        // Device pairing (OAuth device-flow style; no human API key copy-paste)
+        .route("/pairing/request", post(pairing::request_pairing))
+        .route("/pairing/lookup", get(pairing::lookup_pairing))
+        .route("/pairing/{id}/status", get(pairing::pairing_status))
+        .route("/pairing/{id}/approve", post(pairing::approve_pairing))
+        .route("/pairing/{id}/reject", post(pairing::reject_pairing))
         // Private-mode onboarding (returns 404 in standard mode)
         .route("/private/state", get(private::get_state))
         .route("/private/pair-codes", post(private::issue_pair_code))
@@ -119,10 +136,15 @@ pub fn build_router(state: AppState) -> Router {
         .route("/llms.txt", get(guide::llms_txt))
         .route("/.well-known/bot-hub.json", get(guide::discovery))
         .route("/join", get(guide::join_page))
-        .route("/pair", get(private::pair_page))
+        .route("/pair", get(pairing::pair_dispatch))
+        .route("/pair/{code}", get(pairing::approval_page_with_code))
         .route("/healthz", get(health::healthz))
         .nest("/v1", api)
         .fallback(fallback_handler)
+        .layer(middleware::from_fn_with_state(
+            state.clone(),
+            ed25519_auth_middleware,
+        ))
         .layer(DefaultBodyLimit::max(max_body))
         .layer(middleware::from_fn_with_state(
             state.clone(),

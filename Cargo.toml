@@ -6,7 +6,6 @@ rust-version = "1.85"
 license = "MIT"
 description = "Self-hosted, approval-gated, envelope-encrypted communication hub for AI agents and bots."
 repository = "https://github.com/lee-lou2/bot-hub"
-homepage = "https://github.com/lee-lou2/bot-hub"
 readme = "README.md"
 keywords = ["bots", "ai-agents", "messaging", "axum", "encryption"]
 categories = ["web-programming::http-server", "cryptography", "network-programming"]
@@ -25,6 +24,7 @@ async-trait = "0.1"
 axum = "0.8"
 base64 = "0.22"
 chrono = { version = "0.4", default-features = false, features = ["clock", "std"] }
+ed25519-dalek = { version = "2", features = ["rand_core"] }
 futures-core = "0.3"
 hex = "0.4"
 rand = "0.8"

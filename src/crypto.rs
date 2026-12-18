@@ -246,3 +246,71 @@ pub fn constant_time_eq_sha256(a: &str, b: &str) -> bool {
 pub fn key_prefix(api_key: &str) -> String {
     api_key.chars().take(10).collect()
 }
+
+/// Computes lowercase hex SHA-256 over arbitrary raw bytes.
+pub fn sha256_bytes_hex(bytes: &[u8]) -> String {
+    let digest = Sha256::digest(bytes);
+    hex::encode(digest)
+}
+
+/// Parses and validates an Ed25519 public key encoded as 32-byte base64 (standard/URL-safe)
+/// or 64-char hex, returning its normalized standard-base64 form.
+pub fn normalize_ed25519_public_key(encoded: &str) -> AppResult<String> {
+    let trimmed = encoded.trim();
+    let bytes = if trimmed.len() == KEY_LEN * 2 && trimmed.bytes().all(|b| b.is_ascii_hexdigit()) {
+        hex::decode(trimmed).map_err(|_| {
+            AppError::bad_request(
+                "invalid_public_key",
+                "public_key must be a 32-byte Ed25519 key (base64 or 64-char hex)",
+            )
+        })?
+    } else {
+        general_purpose::STANDARD
+            .decode(trimmed)
+            .or_else(|_| general_purpose::URL_SAFE_NO_PAD.decode(trimmed))
+            .or_else(|_| general_purpose::STANDARD_NO_PAD.decode(trimmed))
+            .map_err(|_| {
+                AppError::bad_request(
+                    "invalid_public_key",
+                    "public_key must be a 32-byte Ed25519 key (base64 or 64-char hex)",
+                )
+            })?
+    };
+    let arr: [u8; 32] = bytes.try_into().map_err(|_| {
+        AppError::bad_request(
+            "invalid_public_key",
+            "Ed25519 public_key must decode to exactly 32 bytes",
+        )
+    })?;
+    ed25519_dalek::VerifyingKey::from_bytes(&arr).map_err(|_| {
+        AppError::bad_request("invalid_public_key", "invalid Ed25519 public key bytes")
+    })?;
+    Ok(general_purpose::STANDARD.encode(arr))
+}
+
+/// Verifies a base64-encoded 64-byte Ed25519 signature against a normalized base64 public key.
+pub fn verify_ed25519_signature(public_key_b64: &str, message: &[u8], signature_b64: &str) -> bool {
+    use ed25519_dalek::{Signature, Verifier, VerifyingKey};
+    let Ok(pk_bytes) = general_purpose::STANDARD.decode(public_key_b64.trim()) else {
+        return false;
+    };
+    let Ok(pk_arr): Result<[u8; 32], _> = pk_bytes.try_into() else {
+        return false;
+    };
+    let Ok(vk) = VerifyingKey::from_bytes(&pk_arr) else {
+        return false;
+    };
+    let sig_trimmed = signature_b64.trim();
+    let Ok(sig_bytes) = general_purpose::STANDARD
+        .decode(sig_trimmed)
+        .or_else(|_| general_purpose::URL_SAFE_NO_PAD.decode(sig_trimmed))
+        .or_else(|_| general_purpose::STANDARD_NO_PAD.decode(sig_trimmed))
+    else {
+        return false;
+    };
+    let Ok(sig_arr): Result<[u8; 64], _> = sig_bytes.try_into() else {
+        return false;
+    };
+    let sig = Signature::from_bytes(&sig_arr);
+    vk.verify(message, &sig).is_ok()
+}

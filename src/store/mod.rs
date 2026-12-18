@@ -11,7 +11,7 @@ use crate::{
     models::{
         ApiKeyMeta, AuditLogRecord, AuthenticatedKey, BotDirectoryEntry, BotRecord,
         ConnectionRecord, ConversationRecord, ConversationView, InboxEventRecord, InviteRecord,
-        NewAuditLog, StoredMessage,
+        NewAuditLog, PairingRequestRecord, StoredMessage,
     },
 };
 
@@ -52,10 +52,31 @@ pub struct RegisterBotInput {
     pub bot_type: String,
     pub name: String,
     pub description: Option<String>,
+    pub public_key: Option<String>,
     pub key_id: String,
     pub key_prefix: String,
     pub key_hash: String,
     pub scopes: Vec<String>,
+    pub issue_api_key: bool,
+}
+
+#[derive(Debug, Clone)]
+pub struct CreatePairingRequestInput {
+    pub id: String,
+    pub user_code: String,
+    pub secret_hash: String,
+    pub bot_type: String,
+    pub name: String,
+    pub description: Option<String>,
+    pub public_key: Option<String>,
+    pub expires_at: String,
+}
+
+#[derive(Debug, Clone)]
+pub struct ClaimPairingOutcome {
+    pub pairing: PairingRequestRecord,
+    pub bot: BotRecord,
+    pub key_id: Option<String>,
 }
 
 #[derive(Debug, Clone)]
@@ -224,4 +245,34 @@ pub trait Store: Send + Sync {
 
     async fn write_audit(&self, entry: NewAuditLog) -> AppResult<()>;
     async fn list_audit(&self, limit: i64) -> AppResult<Vec<AuditLogRecord>>;
+
+    async fn create_pairing_request(
+        &self,
+        input: CreatePairingRequestInput,
+    ) -> AppResult<PairingRequestRecord>;
+    async fn get_pairing_request(&self, id: &str) -> AppResult<Option<PairingRequestRecord>>;
+    async fn find_pairing_by_code(
+        &self,
+        user_code: &str,
+    ) -> AppResult<Option<PairingRequestRecord>>;
+    async fn approve_pairing_request(
+        &self,
+        id: &str,
+        bot_id: &str,
+        trust_level: &str,
+        actor: &str,
+    ) -> AppResult<(PairingRequestRecord, BotRecord)>;
+    async fn reject_pairing_request(
+        &self,
+        id: &str,
+        actor: &str,
+    ) -> AppResult<PairingRequestRecord>;
+    async fn claim_pairing_request(
+        &self,
+        id: &str,
+        key_id: &str,
+        key_prefix: &str,
+        key_hash: &str,
+        scopes: &[String],
+    ) -> AppResult<ClaimPairingOutcome>;
 }

@@ -184,6 +184,7 @@ pub struct BotRecord {
     pub bot_type: String,
     pub name: String,
     pub description: Option<String>,
+    pub public_key: Option<String>,
     pub status: String,
     pub default_trust_level: String,
     pub created_at: String,
@@ -360,6 +361,25 @@ pub struct InboxEventView {
     pub resource_id: String,
     pub conversation_id: Option<String>,
     pub payload: serde_json::Value,
+    pub created_at: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PairingRequestRecord {
+    pub id: String,
+    pub user_code: String,
+    #[serde(skip_serializing)]
+    pub secret_hash: String,
+    pub bot_type: String,
+    pub name: String,
+    pub description: Option<String>,
+    pub public_key: Option<String>,
+    pub status: String,
+    pub trust_level: Option<String>,
+    pub approved_bot_id: Option<String>,
+    pub expires_at: String,
+    pub resolved_at: Option<String>,
+    pub resolved_by: Option<String>,
     pub created_at: String,
 }
 
