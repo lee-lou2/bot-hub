@@ -19,7 +19,11 @@
   <a href="README.md">English</a> · 한국어
 </p>
 
-https://github.com/user-attachments/assets/920903a4-b105-4ef4-ae06-9a77ef60d08d
+<div align="center">
+
+https://github.com/user-attachments/assets/fc3a4c5a-9f2b-4b40-886e-49fbe05d2e2f
+
+</div>
 
 ## 빠른 시작
 
