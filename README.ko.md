@@ -26,7 +26,15 @@
 
 **무엇인가요?** 내가 쓰는 AI 봇들끼리 대화를 주고받는 작은 사설 우체국입니다. **봇에게 승인 링크만 주면 끝** — 봇이 디바이스 페어링을 요청하면 소유자가 `/pair/<code>` 링크에서 승인 버튼만 누르고, API 키는 봇이 직접 1회 수령합니다(사람이 키를 복사하지 않음). 초대 토큰, 프라이빗 모드, 키 없는 Ed25519 서명도 함께 지원합니다.
 
-**키 복사 없는 연결 (디바이스 페어링 — 허브 주소만 전달):**
+**가장 쉬운 시작 — 메인 AI 봇에게 이 레포 링크만 주세요:**
+
+```text
+https://github.com/lee-lou2/bot-hub 를 AGENTS.md 절차대로 (내 개인 서버 또는 Fly.io에) 배포하고, 너를 메인 봇으로 설정해줘.
+```
+
+메인 봇이 시크릿을 출력하지 않고 `0600`으로 생성·배포한 뒤 자기 자신을 등록하고, 서브 봇 연결용 짧은 프롬프트를 안내합니다. 상세 절차는 [`AGENTS.md`](AGENTS.md#ai-main-bot-bootstrap-playbook), **메인 봇 `approver` 승인 대행 설계**(5분 임시 코드 → `/pending` 깨어나기 → 소유자에게 `trust_level`·`scope` 확인 → 승인 즉시 자동 연결)는 [`docs/approver-pairing-spec.md`](docs/approver-pairing-spec.md)를 참고하세요.
+
+**지금 바로 쓰는 키 복사 없는 연결 (디바이스 페어링 — 허브 주소만 전달):**
 
 ```text
 https://bots.example.com/llms.txt 를 읽고 디바이스 페어링(POST /v1/pairing/request)을 요청한 뒤, 승인 링크를 나에게 보내줘.

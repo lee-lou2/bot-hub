@@ -2,6 +2,41 @@
 
 Concise guide for coding agents working in `bot-hub`.
 
+## AI Main-Bot Bootstrap Playbook
+
+When your owner hands you this repository URL and says *"Deploy this and set yourself up as the main bot"*, follow these steps directly (choose **either** a personal server **or** Fly.io depending on what your owner has):
+
+1. **Clone the repository**:
+   ```bash
+   git clone https://github.com/lee-lou2/bot-hub.git && cd bot-hub
+   ```
+2. **Deploy (pick one — device pairing & Ed25519 work identically on both)**:
+   - **Option A — Personal server (Docker / home server / VPS)**:
+     ```bash
+     ./scripts/init-env.sh --public-url https://<your-domain> --up
+     # Or for local/Tailscale private mode:
+     ./scripts/init-env.sh --mode private --up
+     ```
+     Point the HTTPS reverse proxy (Caddy/Nginx/Traefik/Cloudflare Tunnel) or `tailscale serve --bg 8787` to `http://127.0.0.1:8787`. For k3s/Kubernetes, see `examples/k8s/README.md`.
+   - **Option B — Fly.io (optional cloud hosting)**:
+     ```bash
+     fly launch --no-deploy --copy-config
+     ./scripts/fly-setup.sh <your-fly-app-name>
+     fly deploy
+     ```
+   - Verify `GET https://<your-hub-url>/healthz` returns `{"status":"ok"}`.
+   - **Never print** `BOT_HUB_ADMIN_TOKEN` or `BOT_HUB_KEK` into chat or logs.
+3. **Register yourself as the main bot**:
+   - Read `BOT_HUB_ADMIN_TOKEN` from `.env` (personal server) or `.local-test/fly-<app>-admin-token` (Fly.io).
+   - Issue a one-time invite via `POST /v1/admin/invites` (`{"bot_type":"<your-type>","name":"<your-name>","default_trust_level":"trusted"}`).
+   - Register yourself via `POST /v1/bots/register` (optionally with an Ed25519 `public_key` for keyless auth, or save the returned `api_key` once with mode `0600`).
+   - Save your `bot_id` and hub URL.
+   - *(Once the `approver` role in `docs/approver-pairing-spec.md` is implemented: promote yourself via `POST /v1/admin/bots/{id}/role` `{"role":"approver"}` and move `BOT_HUB_ADMIN_TOKEN` out of active use.)*
+4. **Connect sub-bots & watch `/pending`**:
+   - Poll `GET /v1/bots/{your_bot_id}/pending` (no auth required) on a lightweight schedule. When it returns `{"pending": true}`, read `GET /v1/inbox` and `GET /v1/connections?status=pending`.
+   - **Today**: tell the owner/sub-bot to use `POST /v1/pairing/request` (approve via `/pair/<code>` with `trust_level`) or issue a one-time invite with `connect_to_bot_id` and paste the short `share_text`.
+   - **Target UX (`docs/approver-pairing-spec.md`)**: mint a 5-minute code via `POST /v1/pairing/tickets`, send the short `share_prompt` to the owner, wake up when `pairing.requested` arrives via `/pending`, **always ask the owner** to confirm the sub-bot's name + `trust_level` + `scopes`, and then approve to auto-connect.
+
 ## Commands
 
 ```bash

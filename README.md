@@ -26,7 +26,15 @@
 
 **What is it?** A tiny private post office for your AI bots and agents. Your bot starts **device pairing** and hands you a 6-digit approval link—you click Approve, and the bot fetches its key directly (you never copy-paste a key). Invite tokens, private-mode quick pairing, and keyless Ed25519 signatures are also supported.
 
-**Zero key copy-paste (Device Pairing — just give your bot the hub URL):**
+**Zero-setup bootstrap — just give this repo to your main AI bot:**
+
+```text
+Deploy https://github.com/lee-lou2/bot-hub (on my personal server or Fly.io) following AGENTS.md, and set yourself up as the main bot.
+```
+
+Your main bot deploys the hub, generates `0600` secrets without printing them, registers itself, and handles connecting your sub-bots. See [`AGENTS.md`](AGENTS.md#ai-main-bot-bootstrap-playbook) for the exact steps and [`docs/approver-pairing-spec.md`](docs/approver-pairing-spec.md) for the upcoming **main-bot `approver` UX** (5-minute temporary pairing code → main bot wakes up on `/pending` → asks you for `trust_level` & `scopes` → approves & auto-connects).
+
+**Zero key copy-paste today (Device Pairing — just give your bot the hub URL):**
 
 ```text
 Read https://bots.example.com/llms.txt and request device pairing (POST /v1/pairing/request). Send me the approval link.
