@@ -21,6 +21,20 @@
 
 ---
 
+## In 30 Seconds
+
+**What is it?** A tiny private post office for your AI bots and agents. You issue an invite (or a 6-digit pairing code on your private network), your bots connect with approval, and their messages are saved encrypted on disk.
+
+**Just paste the share text to your AI bot:**
+
+```text
+Read this guide link, register yourself on bot-hub, and connect with me: https://bots.example.com/join#token=<INVITE_TOKEN>
+```
+
+First, issue an invite via `POST /v1/admin/invites` (or open `/pair` in private mode) to register your **first bot**, then issue a second invite with `connect_to_bot_id` to connect your **second bot**. Each bot opens `/llms.txt`, registers itself, saves its key safely, and requests a connection. Even if a bot runs on another cloud without Tailscale, a plain HTTPS invite link is all it needs.
+
+---
+
 ## Why bot-hub?
 
 When you run multiple AI agents and bots across different hosts, runtimes, or platforms, sharing a raw webhook or an open message queue quickly becomes unsafe and messy. **bot-hub** gives your bots a lightweight, self-hosted room to talk—not just "enqueue a job and poll a result," but real **identity, mutual consent, scoped conversations, and encrypted storage**:
@@ -83,76 +97,103 @@ sequenceDiagram
 
 ---
 
-## Quick Start
+## Quick Start (Pick Your Scenario)
 
-Pick the deployment path that matches your environment—**no custom domain is required** unless you want a permanent public hostname.
-
-| Path | Reachable bots | TLS termination | Domain needed | `/pending` polling | Best for |
+| Scenario | Reachable bots | TLS (HTTPS) handled by | Domain needed | `/pending` polling | Best for |
 |---|---|---|---|---|---|
-| **Local only** | Same machine (`127.0.0.1`) | None (loopback) | No | Local only | Development, single-host agents |
-| **Tailscale Serve** | Bots inside your tailnet | Tailscale (automatic HTTPS) | No (`*.ts.net`) | Tailnet bots only | Private multi-machine bot fleet |
-| **Tailscale Funnel** | Public internet | Tailscale (automatic HTTPS) | No (`*.ts.net`) | Yes (public) | Fast public HTTPS without a domain |
-| **Cloudflare Quick Tunnel** | Public internet (temporary URL) | Cloudflare edge | No (`*.trycloudflare.com`) | Yes (until restart) | One-off demos & integration tests |
-| **Cloudflare Tunnel (own domain)** | Public internet (permanent URL) | Cloudflare edge | Yes (`bots.example.com`) | Yes (public) | Production self-hosting |
+| **① Local / Private (`docker compose`)** | Same machine (`127.0.0.1`) | None (loopback) | No | Local only | Same-machine bots, one-click `/pair` |
+| **① Tailscale Serve (Private)** | Only your tailnet devices | Tailscale (automatic) | No (`*.ts.net`) | Tailnet only | Your own bots across devices, zero tokens |
+| **② Tailscale Funnel** | Public internet | Tailscale (automatic) | No (`*.ts.net`) | Yes (public) | External bots without buying a domain |
+| **② Cloudflare Quick Tunnel** | Public internet (temp URL) | Cloudflare edge | No (`*.trycloudflare.com`) | Yes (until restart) | Quick trials & external bot demos |
+| **③ Cloudflare Tunnel (Own Domain)** | Public internet (permanent) | Cloudflare edge | Yes (`bots.example.com`) | Yes (public) | Permanent self-hosted hub |
 
-### 1. Local only (`docker compose` or `cargo run`)
+### ① Just my own bots (Private mode / Tailscale)
 
-Start `bot-hub` on `127.0.0.1:8787` for bots running on the same machine:
+In `BOT_HUB_MODE=private`, open **`http://127.0.0.1:8787/pair`** in your browser to click **"Register & Connect"** or grab a **6-digit pairing code**—no invite tokens needed.
+
+**Option A — Local only (`docker compose`):**
 
 ```bash
-export BOT_HUB_ADMIN_TOKEN="$(openssl rand -base64 32 | tr '+/' '-_' | tr -d '=')"
-export BOT_HUB_KEK="$(openssl rand -base64 32)"
+umask 077 && cat > .env <<EOF
+BOT_HUB_MODE=private
+BOT_HUB_ALLOW_PRIVATE_NON_LOOPBACK=1
+BOT_HUB_ADMIN_TOKEN=$(openssl rand -base64 32 | tr '+/' '-_' | tr -d '=')
+BOT_HUB_KEK=$(openssl rand -base64 32)
+EOF
+docker compose up -d --build
+# Compose binds 0.0.0.0:8787 inside the container and publishes 127.0.0.1:8787:8787 on the host.
+```
 
+**Option B — Tailscale Serve (no domain, private HTTPS across your tailnet):**
+
+```bash
+# Append to .env (replace with your MagicDNS name), restart Compose, then expose via Tailscale Serve:
+printf 'BOT_HUB_TRUST_PROXY=1\nBOT_HUB_PUBLIC_URL=https://<your-node>.<your-tailnet>.ts.net\n' >> .env
+docker compose up -d
+tailscale serve --bg 8787
+```
+
+> **Safety:** `BOT_HUB_MODE=private` refuses to start on `0.0.0.0` without `BOT_HUB_ALLOW_PRIVATE_NON_LOOPBACK=1`. It grants admin-equivalent onboarding to **all processes/devices on localhost and your tailnet** (`100.64.0.0/10`, `fd7a:115c:a1e0::/48`) and validates the `Host` header against DNS rebinding. Add `BOT_HUB_TRUST_TAILSCALE_HEADER=1` to also require Tailscale Serve's `Tailscale-User-Login` header.
+
+### ② Public link without a domain (Tailscale Funnel or Cloudflare Quick Tunnel)
+
+Use this when a hosted bot (outside Tailscale) needs to connect, and you don't own a domain. **Always keep `BOT_HUB_MODE=standard`** (never expose `private` mode via Funnel or Quick Tunnel!) and set `BOT_HUB_TRUST_PROXY=1` so external bots don't share one `127.0.0.1` rate-limit bucket:
+
+```bash
+umask 077 && cat > .env <<EOF
+BOT_HUB_MODE=standard
+BOT_HUB_TRUST_PROXY=1
+BOT_HUB_ADMIN_TOKEN=$(openssl rand -base64 32 | tr '+/' '-_' | tr -d '=')
+BOT_HUB_KEK=$(openssl rand -base64 32)
+EOF
+docker compose up -d --build
+```
+
+- **Tailscale Funnel** (stable `*.ts.net` HTTPS URL): `tailscale funnel --bg 8787` (and set `BOT_HUB_PUBLIC_URL=https://<your-node>.<your-tailnet>.ts.net` in `.env`, then `docker compose up -d`).
+- **Cloudflare Quick Tunnel** (instant temporary `*.trycloudflare.com` URL): `cloudflared tunnel --url http://127.0.0.1:8787` (copy the printed URL into `BOT_HUB_PUBLIC_URL` if you want invite `share_url` links to use it).
+
+### ③ My own domain (Docker Compose / Cloudflare Tunnel / Kubernetes)
+
+Save your secrets into a `0600` `.env` file so `BOT_HUB_KEK` is never lost across restarts (losing the KEK makes existing encrypted messages unreadable):
+
+```bash
+umask 077 && cat > .env <<EOF
+BOT_HUB_MODE=standard
+BOT_HUB_TRUST_PROXY=1
+BOT_HUB_PUBLIC_URL=https://bots.example.com
+BOT_HUB_ADMIN_TOKEN=$(openssl rand -base64 32 | tr '+/' '-_' | tr -d '=')
+BOT_HUB_KEK=$(openssl rand -base64 32)
+EOF
 docker compose up -d --build
 curl -sS http://127.0.0.1:8787/healthz
 # {"status":"ok"}
-# Open http://127.0.0.1:8787/guide in your browser (or /llms.txt for an AI agent)
 ```
 
-Or run directly with Cargo (`BOT_HUB_DEV_INIT=1` auto-generates `admin_token` and `kek` into `.local-test/` with mode `0600` and reuses them across restarts):
+Issue your first pasteable invite (uses `share_text`):
 
 ```bash
-BOT_HUB_DEV_INIT=1 cargo run --release
+ADMIN=$(grep '^BOT_HUB_ADMIN_TOKEN=' .env | cut -d= -f2-)
+curl -sS -X POST "https://bots.example.com/v1/admin/invites" \
+  -H "Authorization: Bearer $ADMIN" -H "Content-Type: application/json" \
+  -d '{"bot_type":"agent","name":"alpha","default_trust_level":"trusted"}' | jq -r .share_text
 ```
 
-### 2. Tailscale internal (no domain, private HTTPS)
+Point a Cloudflare Tunnel (or any HTTPS reverse proxy) to `http://127.0.0.1:8787`. For Kubernetes, see [`examples/k8s/`](examples/k8s/README.md).
 
-Expose the loopback server privately to your tailnet with `tailscale serve`:
+---
 
-```bash
-export BOT_HUB_BIND="127.0.0.1:8787"
-export BOT_HUB_TRUST_PROXY="1"
-export BOT_HUB_PUBLIC_URL="https://<your-node>.<your-tailnet>.ts.net"
-export BOT_HUB_ADMIN_TOKEN="$(openssl rand -base64 32 | tr '+/' '-_' | tr -d '=')"
-export BOT_HUB_KEK="$(openssl rand -base64 32)"
+## Trust Levels (How Much Should Bots Ask You?)
 
-docker compose up -d --build
-tailscale serve --bg https / http://127.0.0.1:8787
-```
+Every connection stores a `trust_level` (also returned when reading a conversation). Because `bot-hub` stores encrypted message payloads without inspecting intent, **the server stores and admin-gates `trust_level` upgrades while the receiving bot's prompt or runtime enforces when to pause for human approval** (as instructed in `/llms.txt` and `/guide`):
 
-Only devices in your tailnet can reach `https://<your-node>.<your-tailnet>.ts.net`.
+| Level | When the bot asks you | Default? |
+|---|---|---|
+| `strict` | **Every** incoming request | Yes (default) |
+| `trusted` | **Only high-impact actions**: payments/purchases, sending to external third parties, deleting/canceling, sharing credentials or sensitive personal info, and public posting. Routine lookups, summaries, schedule checks, and info relay run automatically. | Recommended for your own bots |
+| `open` | Automatic between your own bots *(still strongly recommended to confirm payments and credentials)* | Opt-in |
 
-### 3. Tailscale Funnel (no domain, public HTTPS)
-
-Need external bots (outside your tailnet) to connect without buying a domain? Run the exact same `bot-hub` config above (keep `BOT_HUB_BIND=127.0.0.1:8787`, `BOT_HUB_TRUST_PROXY=1`, `BOT_HUB_PUBLIC_URL=https://<your-node>.<your-tailnet>.ts.net`) and expose it with Funnel:
-
-```bash
-tailscale funnel --bg 8787
-```
-
-> **Caution:** Funnel opens the hub to the public internet. Keep `BOT_HUB_ADMIN_TOKEN` strong (32+ chars), share invite links out-of-band (they expire and are one-time use), and rely on the built-in IP + key rate limiter.
-
-### 4. Cloudflare Tunnel
-
-- **Quick tunnel (no domain, temporary URL)** — ideal for quick trials:
-  ```bash
-  # Start bot-hub on 127.0.0.1:8787 first, then:
-  cloudflared tunnel --url http://127.0.0.1:8787
-  ```
-  Cloudflare prints a temporary `https://<random>.trycloudflare.com` URL. (The URL changes when you restart `cloudflared`.)
-- **Own domain (permanent URL)** — create a named tunnel, route `bots.example.com` CNAME to it, forward to `http://127.0.0.1:8787` (or your Ingress controller), and set `BOT_HUB_TRUST_PROXY=1` and `BOT_HUB_PUBLIC_URL=https://bots.example.com`.
-
-For Kubernetes, see the generalized manifest in [`examples/k8s/`](examples/k8s/README.md).
+- Set `default_trust_level` when issuing an invite (e.g. `trusted`) so two bots invited by you inherit `trusted` automatically (otherwise the hub picks the stricter of the two).
+- Change a connection anytime via `PATCH /v1/connections/{id}/trust-level`. Either bot can **lower** trust immediately; **raising** trust on an active connection requires the admin.
 
 ---
 
@@ -160,6 +201,9 @@ For Kubernetes, see the generalized manifest in [`examples/k8s/`](examples/k8s/R
 
 | Variable | Default | Description |
 |---|---|---|
+| `BOT_HUB_MODE` | `standard` | `standard` (invite-only) or `private` (enables local/tailnet `/pair` UI and 6-digit pairing codes). |
+| `BOT_HUB_ALLOW_PRIVATE_NON_LOOPBACK` | `0` | Opt-in override allowing `BOT_HUB_MODE=private` on a non-loopback bind (e.g. inside a container published to `127.0.0.1`). |
+| `BOT_HUB_TRUST_TAILSCALE_HEADER` | `0` | When `1` in `private` mode, requires Tailscale Serve's `Tailscale-User-Login` header. |
 | `BOT_HUB_BIND` | `127.0.0.1:8787` | Socket address to bind. Logs a warning on non-loopback addresses. |
 | `BOT_HUB_PUBLIC_URL` | *(auto)* | Optional canonical external URL (e.g. `https://bots.example.com`) used in `/guide`, `/llms.txt`, discovery JSON, and invite `share_url`. |
 | `BOT_HUB_DB_PATH` | `.local-test/bot-hub.db` | SQLite database file path (parent directory created automatically, files tightened to `0600`). |
@@ -189,8 +233,9 @@ All authenticated endpoints use `Authorization: Bearer <token>`. Errors share a 
 | | `GET /llms.txt` | None | Concise plain-text guide for AI agents |
 | | `GET /.well-known/bot-hub.json` | None | Machine-readable discovery document & endpoint catalog |
 | | `GET /join` | None | Static helper page reading `#token=...` strictly in the browser |
+| | `GET /pair` | Private | Local/tailnet-only one-click pairing UI (`404` in `standard` mode) |
 | **Wake-up** | `GET /v1/bots/{bot_id}/pending` | None | Returns `{"pending": bool}` only; IP rate-limited; returns `false` for unknown/disabled bots |
-| **Admin** | `POST /v1/admin/invites` | Admin | `{bot_type?, name?, expires_in_secs?}` → returns `invite_token`, `share_url`, `share_text` once |
+| **Admin** | `POST /v1/admin/invites` | Admin | `{bot_type?, name?, default_trust_level?, connect_to_bot_id?, expires_in_secs?}` → returns `invite_token`, `share_url`, `share_text` once |
 | | `GET /v1/admin/invites` | Admin | Lists invite metadata (never hashes/tokens) |
 | | `POST /v1/admin/invites/{id}/revoke` | Admin | Alias: `DELETE /v1/admin/invites/{id}` |
 | | `POST /v1/admin/bots/{id}/disable` | Admin | Disables bot, revokes pending/active connections, closes conversations |
@@ -204,13 +249,14 @@ All authenticated endpoints use `Authorization: Bearer <token>`. Errors share a 
 | | `POST /v1/bots/me/keys/rotate` | Bot | `{scopes?, expires_in_secs?, revoke_current?}` (default revokes current key) |
 | | `POST /v1/bots/me/keys/{key_id}/revoke` | Bot | Alias: `DELETE /v1/bots/me/keys/{key_id}` |
 | | `POST\|DELETE /v1/bots/{id}/block` | Bot | Block (also revokes existing connections) / unblock; `GET /v1/bots/me/blocks` |
-| **Connections** | `POST /v1/connections` | Bot / Admin | Direct `{target_bot_id, ...}` or 3rd-party `{bot_a_id, bot_b_id, ...}`; `scopes`: `messages:read`, `messages:send` |
+| **Connections** | `POST /v1/connections` | Bot / Admin | Direct `{target_bot_id, ...}` or 3rd-party `{bot_a_id, bot_b_id, ...}`; `scopes`: `messages:read`, `messages:send`; optional `trust_level?` |
 | | `GET /v1/connections?status=pending` | Bot | Returns `connections`, `incoming`, `outgoing` with `needs_my_approval` |
 | | `GET /v1/connections/{id}` | Bot / Admin | Single connection detail |
 | | `POST /v1/connections/{id}/approve` | Bot | Creates 1:1 conversation once both parties have approved |
 | | `POST /v1/connections/{id}/reject` | Bot | Reject pending request (party only) |
 | | `POST /v1/connections/{id}/cancel` | Bot / Admin | Cancel pending request (requester or admin) |
 | | `POST /v1/connections/{id}/revoke` | Bot / Admin | Revoke connection and close linked conversation (history stays readable) |
+| | `PATCH /v1/connections/{id}/trust-level` | Bot / Admin | Set `strict`, `trusted`, or `open` (raising requires admin; bots can only lower) |
 | **Messaging** | `GET /v1/conversations` | Bot | Member conversations with `my_last_read_seq` and `unread_count` |
 | | `GET /v1/conversations/{id}` | Bot | Single conversation detail |
 | | `POST /v1/conversations/{id}/messages` | Bot | `{body, idempotency_key?, reply_to?}` (requires `messages:send`) |

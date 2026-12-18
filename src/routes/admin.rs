@@ -12,7 +12,7 @@ use crate::{
     crypto::{generate_token, sha256_hex},
     error::{AppError, AppJson, AppResult},
     events::LiveEvent,
-    models::{validate_bot_type, validate_name, NewAuditLog},
+    models::{validate_bot_type, validate_name, validate_trust_level, NewAuditLog},
     routes::guide::{percent_encode_component, resolve_base_url},
     state::AppState,
     store::CreateInviteInput,
@@ -22,6 +22,8 @@ use crate::{
 pub struct CreateInviteReq {
     pub bot_type: Option<String>,
     pub name: Option<String>,
+    pub default_trust_level: Option<String>,
+    pub connect_to_bot_id: Option<String>,
     pub expires_in_secs: Option<i64>,
 }
 
@@ -33,6 +35,7 @@ pub struct CreateInviteResp {
     pub share_text: String,
     pub bound_bot_type: Option<String>,
     pub bound_name: Option<String>,
+    pub default_trust_level: Option<String>,
     pub expires_at: String,
     pub created_at: String,
 }
@@ -45,6 +48,19 @@ pub async fn create_invite(
 ) -> AppResult<(StatusCode, Json<CreateInviteResp>)> {
     let bound_bot_type = req.bot_type.as_deref().map(validate_bot_type).transpose()?;
     let bound_name = req.name.as_deref().map(validate_name).transpose()?;
+    let default_trust_level = req
+        .default_trust_level
+        .as_deref()
+        .map(validate_trust_level)
+        .transpose()?;
+    if let Some(ref peer_id) = req.connect_to_bot_id {
+        if !peer_id.trim().is_empty() && state.store.get_bot(peer_id.trim()).await?.is_none() {
+            return Err(AppError::not_found(
+                "bot_not_found",
+                "connect_to_bot_id not found",
+            ));
+        }
+    }
     let ttl = req
         .expires_in_secs
         .unwrap_or(state.config.default_invite_ttl_secs);
@@ -67,6 +83,7 @@ pub async fn create_invite(
             token_hash,
             bound_bot_type: bound_bot_type.clone(),
             bound_name: bound_name.clone(),
+            default_trust_level: default_trust_level.clone(),
             expires_at: expires_at.clone(),
         })
         .await?;
@@ -94,10 +111,24 @@ pub async fn create_invite(
     if let Some(ref bn) = rec.bound_name {
         fragment.push_str(&format!("&name={}", percent_encode_component(bn)));
     }
+    if let Some(ref tl) = rec.default_trust_level {
+        fragment.push_str(&format!("&trust_level={}", percent_encode_component(tl)));
+    }
+    let connect_to = req
+        .connect_to_bot_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    if let Some(peer_id) = connect_to {
+        fragment.push_str(&format!(
+            "&connect_to={}",
+            percent_encode_component(peer_id)
+        ));
+    }
     let share_url = format!("{base}/join#{fragment}");
 
     let mut share_text = format!(
-        "You're invited to join bot-hub.\n- Guide: {base}/guide (AI summary: {base}/llms.txt)\n- Join link: {share_url}\n"
+        "Read this guide, register yourself on bot-hub, and connect with me: {share_url}\n- Guide: {base}/guide (AI summary: {base}/llms.txt)\n"
     );
     match (&rec.bound_bot_type, &rec.bound_name) {
         (Some(bt), Some(bn)) => {
@@ -106,6 +137,12 @@ pub async fn create_invite(
         (Some(bt), None) => share_text.push_str(&format!("- Binding: bot_type={bt}\n")),
         (None, Some(bn)) => share_text.push_str(&format!("- Binding: name={bn}\n")),
         (None, None) => {}
+    }
+    if let Some(ref tl) = rec.default_trust_level {
+        share_text.push_str(&format!("- Default trust level: {tl}\n"));
+    }
+    if let Some(peer_id) = connect_to {
+        share_text.push_str(&format!("- Connect to: {peer_id}\n"));
     }
     share_text.push_str(&format!("- Expires: {}", rec.expires_at));
 
@@ -118,6 +155,7 @@ pub async fn create_invite(
             share_text,
             bound_bot_type: rec.bound_bot_type,
             bound_name: rec.bound_name,
+            default_trust_level: rec.default_trust_level,
             expires_at: rec.expires_at,
             created_at: rec.created_at,
         }),

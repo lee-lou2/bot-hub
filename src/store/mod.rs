@@ -21,7 +21,21 @@ pub struct CreateInviteInput {
     pub token_hash: String,
     pub bound_bot_type: Option<String>,
     pub bound_name: Option<String>,
+    pub default_trust_level: Option<String>,
     pub expires_at: String,
+}
+
+#[derive(Debug, Clone)]
+pub struct RegisterBotDirectInput {
+    pub bot_id: String,
+    pub bot_type: String,
+    pub name: String,
+    pub description: Option<String>,
+    pub default_trust_level: String,
+    pub key_id: String,
+    pub key_prefix: String,
+    pub key_hash: String,
+    pub scopes: Vec<String>,
 }
 
 #[derive(Debug, Clone)]
@@ -57,6 +71,7 @@ pub struct CreateConnectionInput {
     pub requested_by_id: String,
     pub purpose: Option<String>,
     pub scopes: Vec<String>,
+    pub trust_level: String,
     pub pre_approve_a: bool,
     pub pre_approve_b: bool,
     pub expires_at: String,
@@ -101,6 +116,7 @@ pub trait Store: Send + Sync {
     async fn revoke_invite(&self, invite_id: &str) -> AppResult<InviteRecord>;
 
     async fn register_bot(&self, input: RegisterBotInput) -> AppResult<BotRecord>;
+    async fn register_bot_direct(&self, input: RegisterBotDirectInput) -> AppResult<BotRecord>;
     async fn get_bot(&self, bot_id: &str) -> AppResult<Option<BotRecord>>;
     async fn has_pending_activity(&self, bot_id: &str) -> AppResult<bool>;
     async fn list_active_bots(&self) -> AppResult<Vec<BotDirectoryEntry>>;
@@ -148,6 +164,14 @@ pub trait Store: Send + Sync {
         conn_id: &str,
         actor_label: &str,
     ) -> AppResult<ConnectionRecord>;
+    async fn update_connection_trust_level(
+        &self,
+        conn_id: &str,
+        trust_level: &str,
+        allow_raise_active: bool,
+        actor_bot_id: Option<&str>,
+    ) -> AppResult<ConnectionRecord>;
+    async fn list_pending_connections(&self) -> AppResult<Vec<ConnectionRecord>>;
 
     async fn list_conversations(&self, bot_id: &str) -> AppResult<Vec<ConversationView>>;
     async fn get_conversation(&self, conv_id: &str) -> AppResult<Option<ConversationRecord>>;

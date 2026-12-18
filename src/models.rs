@@ -8,6 +8,41 @@ pub const DEFAULT_BOT_SCOPE: &str = "bot:all";
 pub const CONN_SCOPE_READ: &str = "messages:read";
 pub const CONN_SCOPE_SEND: &str = "messages:send";
 
+pub const TRUST_STRICT: &str = "strict";
+pub const TRUST_TRUSTED: &str = "trusted";
+pub const TRUST_OPEN: &str = "open";
+
+/// Validates a connection/bot trust level (`strict`, `trusted`, or `open`).
+pub fn validate_trust_level(raw: &str) -> AppResult<String> {
+    let s = raw.trim().to_ascii_lowercase();
+    match s.as_str() {
+        TRUST_STRICT | TRUST_TRUSTED | TRUST_OPEN => Ok(s),
+        _ => Err(AppError::bad_request(
+            "invalid_trust_level",
+            "trust_level must be one of: strict, trusted, open",
+        )),
+    }
+}
+
+/// Numeric rank where a smaller value means stricter approval requirements.
+pub fn trust_rank(level: &str) -> u8 {
+    match level {
+        TRUST_STRICT => 0,
+        TRUST_TRUSTED => 1,
+        TRUST_OPEN => 2,
+        _ => 0,
+    }
+}
+
+/// Returns the stricter (lower-trust) of two trust levels.
+pub fn stricter_trust<'a>(a: &'a str, b: &'a str) -> &'a str {
+    if trust_rank(a) <= trust_rank(b) {
+        a
+    } else {
+        b
+    }
+}
+
 pub fn validate_connection_scopes(scopes: Option<Vec<String>>) -> AppResult<Vec<String>> {
     let raw = match scopes {
         Some(v) if !v.is_empty() => v,
@@ -133,6 +168,7 @@ pub struct InviteRecord {
     pub id: String,
     pub bound_bot_type: Option<String>,
     pub bound_name: Option<String>,
+    pub default_trust_level: Option<String>,
     pub created_by: String,
     pub expires_at: String,
     pub used_at: Option<String>,
@@ -148,6 +184,7 @@ pub struct BotRecord {
     pub name: String,
     pub description: Option<String>,
     pub status: String,
+    pub default_trust_level: String,
     pub created_at: String,
     pub disabled_at: Option<String>,
 }
@@ -190,6 +227,7 @@ pub struct ConnectionRecord {
     pub requested_by_id: String,
     pub purpose: Option<String>,
     pub scopes: Vec<String>,
+    pub trust_level: String,
     pub status: String,
     pub approved_a_at: Option<String>,
     pub approved_b_at: Option<String>,
@@ -264,6 +302,7 @@ pub struct ConversationView {
     pub id: String,
     pub kind: String,
     pub connection_id: Option<String>,
+    pub trust_level: Option<String>,
     pub title: Option<String>,
     pub status: String,
     pub encryption_scheme: String,

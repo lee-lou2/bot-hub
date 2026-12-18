@@ -49,7 +49,8 @@ src/
     ├── connections.rs # Direct/third-party requests, list (incoming/outgoing), approve/reject/cancel/revoke
     ├── conversations.rs # List/get conversations, ack (clamped to max seq)
     ├── messages.rs    # Send (idempotency), list (cursor), SSE events stream
-    └── inbox.rs       # Unified polling (decrypts message.created on read if scope allows)
+    ├── inbox.rs       # Unified polling (decrypts message.created on read if scope allows)
+    └── private.rs     # /pair UI & /v1/private/* (404 in standard mode; local/tailnet only)
 tests/
 └── integration.rs     # End-to-end HTTP + SSE + SQLite plaintext inspection tests
 ```

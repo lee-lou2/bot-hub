@@ -1,11 +1,11 @@
 //! Bearer authentication extractors ([`AdminAuth`], [`BotAuth`], [`CallerAuth`])
 //! and dual IP + principal rate-limiting middleware.
 
-use std::net::SocketAddr;
+use std::net::{IpAddr, SocketAddr};
 
 use axum::{
     extract::{ConnectInfo, FromRequestParts, Request},
-    http::{header, request::Parts},
+    http::{header, request::Parts, HeaderMap},
     middleware::Next,
     response::Response,
 };
@@ -150,6 +150,53 @@ impl FromRequestParts<AppState> for CallerAuth {
     }
 }
 
+/// Resolves the caller's IP address, respecting `X-Forwarded-For` only when `trust_proxy` is enabled.
+///
+/// Uses the rightmost valid IP in `X-Forwarded-For` (the hop appended by the trusted proxy)
+/// so a client cannot spoof its IP by prepending a fake leftmost entry.
+pub fn resolve_client_ip(
+    trust_proxy: bool,
+    headers: &HeaderMap,
+    peer_ip: Option<IpAddr>,
+) -> String {
+    if trust_proxy {
+        if let Some(xff) = headers.get("x-forwarded-for").and_then(|v| v.to_str().ok()) {
+            if let Some(ip) = xff
+                .split(',')
+                .rev()
+                .map(str::trim)
+                .find_map(|s| s.parse::<IpAddr>().ok())
+            {
+                return ip.to_string();
+            }
+        }
+    }
+    peer_ip
+        .map(|ip| ip.to_string())
+        .unwrap_or_else(|| "127.0.0.1".to_string())
+}
+
+/// Returns true if `ip_str` parses as a loopback address or Tailscale CGNAT (`100.64.0.0/10`)
+/// or Tailscale IPv6 ULA (`fd7a:115c:a1e0::/48`).
+pub fn is_local_or_tailnet_ip(ip_str: &str) -> bool {
+    let Ok(ip) = ip_str.parse::<IpAddr>() else {
+        return false;
+    };
+    if ip.is_loopback() {
+        return true;
+    }
+    match ip {
+        IpAddr::V4(v4) => {
+            let [a, b, _, _] = v4.octets();
+            a == 100 && (64..=127).contains(&b)
+        }
+        IpAddr::V6(v6) => {
+            let seg = v6.segments();
+            seg[0] == 0xfd7a && seg[1] == 0x115c && seg[2] == 0xa1e0
+        }
+    }
+}
+
 pub async fn rate_limit_middleware(
     axum::extract::State(state): axum::extract::State<AppState>,
     req: Request,
@@ -162,21 +209,8 @@ pub async fn rate_limit_middleware(
     let peer_ip = req
         .extensions()
         .get::<ConnectInfo<SocketAddr>>()
-        .map(|ci| ci.0.ip().to_string());
-
-    let client_ip = if state.config.trust_proxy {
-        req.headers()
-            .get("x-forwarded-for")
-            .and_then(|v| v.to_str().ok())
-            .and_then(|s| s.split(',').next())
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .map(str::to_string)
-            .or(peer_ip)
-            .unwrap_or_else(|| "local".to_string())
-    } else {
-        peer_ip.unwrap_or_else(|| "local".to_string())
-    };
+        .map(|ci| ci.0.ip());
+    let client_ip = resolve_client_ip(state.config.trust_proxy, req.headers(), peer_ip);
 
     // Always enforce IP bucket so rotating fake Bearer tokens cannot bypass rate limiting.
     state.rate_limiter.check(&format!("ip:{client_ip}"))?;

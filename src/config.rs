@@ -18,11 +18,21 @@ use crate::{
 /// Minimum accepted character length for `BOT_HUB_ADMIN_TOKEN`.
 pub const MIN_ADMIN_TOKEN_LEN: usize = 32;
 
+/// Operating mode of the server.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum HubMode {
+    /// Default mode: invite-only registration and explicit connection approvals.
+    Standard,
+    /// Local/tailnet-only mode: enables `/pair` UI, 6-digit pairing codes, and one-click connect.
+    Private,
+}
+
 /// Runtime configuration for a `bot-hub` server instance.
 ///
 /// Secrets (`admin_token`, `key_master`) are redacted in [`std::fmt::Debug`].
 #[derive(Clone)]
 pub struct Config {
+    pub mode: HubMode,
     pub bind: SocketAddr,
     pub public_url: Option<String>,
     pub db_path: PathBuf,
@@ -32,6 +42,7 @@ pub struct Config {
     pub rate_limit_per_min: u32,
     pub rate_limit_burst: u32,
     pub trust_proxy: bool,
+    pub trust_tailscale_header: bool,
     pub default_connection_ttl_secs: i64,
     pub default_invite_ttl_secs: i64,
     pub dev_secrets_dir: Option<PathBuf>,
@@ -40,6 +51,7 @@ pub struct Config {
 impl std::fmt::Debug for Config {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("Config")
+            .field("mode", &self.mode)
             .field("bind", &self.bind)
             .field("public_url", &self.public_url)
             .field("db_path", &self.db_path)
@@ -49,6 +61,7 @@ impl std::fmt::Debug for Config {
             .field("rate_limit_per_min", &self.rate_limit_per_min)
             .field("rate_limit_burst", &self.rate_limit_burst)
             .field("trust_proxy", &self.trust_proxy)
+            .field("trust_tailscale_header", &self.trust_tailscale_header)
             .field(
                 "default_connection_ttl_secs",
                 &self.default_connection_ttl_secs,
@@ -80,10 +93,31 @@ impl Config {
             )
         };
 
+        let mode = match env_or("BOT_HUB_MODE", "standard")
+            .to_ascii_lowercase()
+            .as_str()
+        {
+            "standard" => HubMode::Standard,
+            "private" => HubMode::Private,
+            other => {
+                return Err(AppError::internal(format!(
+                    "invalid BOT_HUB_MODE '{other}'; expected 'standard' or 'private'"
+                )));
+            }
+        };
+
         let bind_str = env_or("BOT_HUB_BIND", "127.0.0.1:8787");
         let bind: SocketAddr = bind_str
             .parse()
             .map_err(|e| AppError::internal(format!("invalid BOT_HUB_BIND '{bind_str}': {e}")))?;
+
+        let allow_private_non_loopback = parse_flag("BOT_HUB_ALLOW_PRIVATE_NON_LOOPBACK");
+        if mode == HubMode::Private && !bind.ip().is_loopback() && !allow_private_non_loopback {
+            return Err(AppError::internal(
+                "BOT_HUB_MODE=private requires a loopback bind address (e.g. 127.0.0.1:8787); \
+                 put Tailscale Serve or a local reverse proxy in front, or set BOT_HUB_ALLOW_PRIVATE_NON_LOOPBACK=1 inside a loopback-published container",
+            ));
+        }
 
         let public_url = match non_empty("BOT_HUB_PUBLIC_URL") {
             Some(raw) => {
@@ -156,6 +190,7 @@ impl Config {
             60,
         )?;
         let trust_proxy = parse_flag("BOT_HUB_TRUST_PROXY");
+        let trust_tailscale_header = parse_flag("BOT_HUB_TRUST_TAILSCALE_HEADER");
         let default_connection_ttl_secs = parse_opt_or(
             "BOT_HUB_CONNECTION_TTL_SECS",
             non_empty("BOT_HUB_CONNECTION_TTL_SECS"),
@@ -168,6 +203,7 @@ impl Config {
         )?;
 
         Ok(Self {
+            mode,
             bind,
             public_url,
             db_path,
@@ -177,6 +213,7 @@ impl Config {
             rate_limit_per_min,
             rate_limit_burst,
             trust_proxy,
+            trust_tailscale_header,
             default_connection_ttl_secs,
             default_invite_ttl_secs,
             dev_secrets_dir: used_dev_dir.then_some(dev_dir),
@@ -185,6 +222,7 @@ impl Config {
 
     pub fn for_test(db_path: PathBuf, admin_token: String, kek_base64: &str) -> Self {
         Self {
+            mode: HubMode::Standard,
             bind: "127.0.0.1:0".parse().unwrap(),
             public_url: None,
             db_path,
@@ -194,6 +232,7 @@ impl Config {
             rate_limit_per_min: 10_000,
             rate_limit_burst: 1_000,
             trust_proxy: false,
+            trust_tailscale_header: false,
             default_connection_ttl_secs: 3600,
             default_invite_ttl_secs: 3600,
             dev_secrets_dir: None,

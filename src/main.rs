@@ -21,6 +21,7 @@ async fn main() {
         }
     };
 
+    let mode = config.mode;
     let bind = config.bind;
     let public_url = config.public_url.clone();
     let db_path = config.db_path.clone();
@@ -61,7 +62,12 @@ async fn main() {
             "dev-init active (secrets stored with mode 0600, never logged)"
         );
     }
-    if !bind.ip().is_loopback() {
+    if mode == bot_hub::config::HubMode::Private && !bind.ip().is_loopback() {
+        tracing::warn!(
+            %bind,
+            "BOT_HUB_MODE=private is bound to a non-loopback address via override; ensure ONLY localhost/tailnet can reach this port"
+        );
+    } else if !bind.ip().is_loopback() {
         tracing::warn!(
             %bind,
             trust_proxy,
@@ -70,6 +76,7 @@ async fn main() {
     }
     let display_base = public_url.unwrap_or_else(|| format!("http://{bind}"));
     tracing::info!(
+        ?mode,
         %bind,
         db = %db_path.display(),
         guide_url = %format!("{display_base}/guide"),

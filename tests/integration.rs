@@ -2038,3 +2038,494 @@ async fn test_21_invite_share_url_and_join_page() {
         .unwrap();
     assert_eq!(reuse.status(), StatusCode::CONFLICT);
 }
+
+#[tokio::test]
+async fn test_22_trust_levels_inheritance_and_update_rules() {
+    let h = TestHarness::start_with_override(|cfg| {
+        cfg.public_url = Some("https://bots.example.com".to_string());
+    })
+    .await;
+
+    // Issue invites with default_trust_level=trusted for A and B
+    let inv_a: Value = h
+        .client
+        .post(h.url("/v1/admin/invites"))
+        .bearer_auth(&h.admin_token)
+        .json(&json!({ "default_trust_level": "trusted" }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let a: Value = h
+        .client
+        .post(h.url("/v1/bots/register"))
+        .json(
+            &json!({ "invite_token": inv_a["invite_token"], "bot_type": "agent", "name": "tl-a" }),
+        )
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let a_id = a["bot_id"].as_str().unwrap();
+    let a_key = a["api_key"].as_str().unwrap();
+
+    // Invite B with default_trust_level=trusted AND connect_to_bot_id=a_id
+    let inv_b: Value = h
+        .client
+        .post(h.url("/v1/admin/invites"))
+        .bearer_auth(&h.admin_token)
+        .json(&json!({ "default_trust_level": "trusted", "connect_to_bot_id": a_id }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert!(inv_b["share_url"]
+        .as_str()
+        .unwrap()
+        .contains(&format!("connect_to={a_id}")));
+    assert!(inv_b["share_url"]
+        .as_str()
+        .unwrap()
+        .contains("trust_level=trusted"));
+
+    let b: Value = h
+        .client
+        .post(h.url("/v1/bots/register"))
+        .json(
+            &json!({ "invite_token": inv_b["invite_token"], "bot_type": "worker", "name": "tl-b" }),
+        )
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let b_id = b["bot_id"].as_str().unwrap();
+    let b_key = b["api_key"].as_str().unwrap();
+
+    // Bot C has default strict
+    let c = h.register_bot("agent", "tl-c").await;
+
+    // A -> B inherits trusted (both trusted)
+    let conn_ab: Value = h
+        .client
+        .post(h.url("/v1/connections"))
+        .bearer_auth(a_key)
+        .json(&json!({ "target_bot_id": b_id }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let conn_ab_id = conn_ab["connection"]["id"].as_str().unwrap();
+    assert_eq!(conn_ab["connection"]["trust_level"], "trusted");
+
+    let appr_ab: Value = h
+        .client
+        .post(h.url(&format!("/v1/connections/{conn_ab_id}/approve")))
+        .bearer_auth(b_key)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let conv_ab_id = appr_ab["connection"]["conversation_id"].as_str().unwrap();
+
+    // Conversation view surfaces trust_level
+    let conv_view: Value = h
+        .client
+        .get(h.url(&format!("/v1/conversations/{conv_ab_id}")))
+        .bearer_auth(a_key)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(conv_view["conversation"]["trust_level"], "trusted");
+
+    // A -> C inherits stricter strict
+    let conn_ac: Value = h
+        .client
+        .post(h.url("/v1/connections"))
+        .bearer_auth(a_key)
+        .json(&json!({ "target_bot_id": c.id }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let conn_ac_id = conn_ac["connection"]["id"].as_str().unwrap();
+    assert_eq!(conn_ac["connection"]["trust_level"], "strict");
+
+    // Requester A cannot raise trust_level on a PENDING connection either (TOCTOU guard)
+    assert_eq!(
+        h.client
+            .patch(h.url(&format!("/v1/connections/{conn_ac_id}/trust-level")))
+            .bearer_auth(a_key)
+            .json(&json!({ "trust_level": "open" }))
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::FORBIDDEN
+    );
+
+    // Single bot can lower active connection trusted -> strict
+    let lowered = h
+        .client
+        .patch(h.url(&format!("/v1/connections/{conn_ab_id}/trust-level")))
+        .bearer_auth(a_key)
+        .json(&json!({ "trust_level": "strict" }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(lowered.status(), StatusCode::OK);
+    assert_eq!(
+        lowered.json::<Value>().await.unwrap()["connection"]["trust_level"],
+        "strict"
+    );
+
+    // Single bot CANNOT raise active connection strict -> open
+    let raised_bot = h
+        .client
+        .patch(h.url(&format!("/v1/connections/{conn_ab_id}/trust-level")))
+        .bearer_auth(a_key)
+        .json(&json!({ "trust_level": "open" }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(raised_bot.status(), StatusCode::FORBIDDEN);
+
+    // Admin CAN raise active connection strict -> trusted
+    let raised_admin = h
+        .client
+        .patch(h.url(&format!("/v1/connections/{conn_ab_id}/trust-level")))
+        .bearer_auth(&h.admin_token)
+        .json(&json!({ "trust_level": "trusted" }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(raised_admin.status(), StatusCode::OK);
+    assert_eq!(
+        raised_admin.json::<Value>().await.unwrap()["connection"]["trust_level"],
+        "trusted"
+    );
+
+    // Invalid trust_level -> 400
+    assert_eq!(
+        h.client
+            .patch(h.url(&format!("/v1/connections/{conn_ab_id}/trust-level")))
+            .bearer_auth(&h.admin_token)
+            .json(&json!({ "trust_level": "yolo" }))
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::BAD_REQUEST
+    );
+}
+
+#[tokio::test]
+async fn test_23_private_mode_pairing_and_guards() {
+    use bot_hub::config::HubMode;
+
+    // Config rejects private mode on non-loopback without override
+    let kek = generate_kek_base64();
+    let tok = "a".repeat(32);
+    let lookup = |pairs: &[(&str, &str)]| {
+        let map: HashMap<String, String> = pairs
+            .iter()
+            .map(|(k, v)| ((*k).to_string(), (*v).to_string()))
+            .collect();
+        Config::from_lookup(move |k| map.get(k).cloned())
+    };
+    assert!(lookup(&[
+        ("BOT_HUB_MODE", "private"),
+        ("BOT_HUB_BIND", "0.0.0.0:8787"),
+        ("BOT_HUB_ADMIN_TOKEN", &tok),
+        ("BOT_HUB_KEK", &kek),
+    ])
+    .is_err());
+    assert!(lookup(&[
+        ("BOT_HUB_MODE", "private"),
+        ("BOT_HUB_BIND", "127.0.0.1:8787"),
+        ("BOT_HUB_ADMIN_TOKEN", &tok),
+        ("BOT_HUB_KEK", &kek),
+    ])
+    .is_ok());
+    assert!(lookup(&[
+        ("BOT_HUB_MODE", "private"),
+        ("BOT_HUB_BIND", "0.0.0.0:8787"),
+        ("BOT_HUB_ALLOW_PRIVATE_NON_LOOPBACK", "1"),
+        ("BOT_HUB_ADMIN_TOKEN", &tok),
+        ("BOT_HUB_KEK", &kek),
+    ])
+    .is_ok());
+
+    // Standard mode returns 404 for /pair and /v1/private/register
+    let std_h = TestHarness::start().await;
+    assert_eq!(
+        std_h
+            .client
+            .get(std_h.url("/pair"))
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::NOT_FOUND
+    );
+    assert_eq!(
+        std_h
+            .client
+            .post(std_h.url("/v1/private/register"))
+            .header("x-bot-hub-private", "1")
+            .json(&json!({ "bot_type": "agent", "name": "x" }))
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::NOT_FOUND
+    );
+
+    // Private mode with trust_proxy + trust_tailscale_header
+    let h = TestHarness::start_with_override(|cfg| {
+        cfg.mode = HubMode::Private;
+        cfg.trust_proxy = true;
+        cfg.trust_tailscale_header = true;
+    })
+    .await;
+
+    // Missing Tailscale-User-Login -> 403
+    assert_eq!(
+        h.client
+            .get(h.url("/v1/private/state"))
+            .header("x-forwarded-for", "100.64.0.10")
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::FORBIDDEN
+    );
+
+    // Public IP -> 403 even with Tailscale header
+    assert_eq!(
+        h.client
+            .get(h.url("/v1/private/state"))
+            .header("x-forwarded-for", "203.0.113.5")
+            .header("tailscale-user-login", "alice@example.com")
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::FORBIDDEN
+    );
+
+    // Missing X-Bot-Hub-Private header for codeless register -> 403
+    assert_eq!(
+        h.client
+            .post(h.url("/v1/private/register"))
+            .header("x-forwarded-for", "100.64.0.10")
+            .header("tailscale-user-login", "alice@example.com")
+            .json(&json!({ "bot_type": "agent", "name": "no-hdr" }))
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::FORBIDDEN
+    );
+
+    // Direct register bot A with header
+    let reg_a: Value = h
+        .client
+        .post(h.url("/v1/private/register"))
+        .header("x-forwarded-for", "100.64.0.10")
+        .header("tailscale-user-login", "alice@example.com")
+        .header("x-bot-hub-private", "1")
+        .json(&json!({ "bot_type": "agent", "name": "priv-a", "trust_level": "trusted" }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let a_id = reg_a["bot_id"].as_str().unwrap();
+
+    // Issue 6-digit pairing code auto-connecting to A
+    let pc: Value = h
+        .client
+        .post(h.url("/v1/private/pair-codes"))
+        .header("x-forwarded-for", "100.64.0.10")
+        .header("tailscale-user-login", "alice@example.com")
+        .header("x-bot-hub-private", "1")
+        .json(&json!({ "auto_connect_bot_id": a_id, "default_trust_level": "trusted" }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let code = pc["code"].as_str().unwrap();
+    assert_eq!(code.len(), 6);
+
+    // Brute-force wrong code 5 times from 100.64.0.99 -> 6th returns 429
+    for _ in 0..5 {
+        let r = h
+            .client
+            .post(h.url("/v1/private/register"))
+            .header("x-forwarded-for", "100.64.0.99")
+            .header("tailscale-user-login", "alice@example.com")
+            .json(&json!({ "code": "000000", "bot_type": "agent", "name": "brute" }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r.status(), StatusCode::UNAUTHORIZED);
+    }
+    let locked = h
+        .client
+        .post(h.url("/v1/private/register"))
+        .header("x-forwarded-for", "100.64.0.99")
+        .header("tailscale-user-login", "alice@example.com")
+        .json(&json!({ "code": code, "bot_type": "agent", "name": "brute" }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(locked.status(), StatusCode::TOO_MANY_REQUESTS);
+
+    // Spoofed leftmost XFF "127.0.0.1, 203.0.113.5" -> 403 (uses rightmost IP)
+    assert_eq!(
+        h.client
+            .get(h.url("/v1/private/state"))
+            .header("x-forwarded-for", "127.0.0.1, 203.0.113.5")
+            .header("tailscale-user-login", "alice@example.com")
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::FORBIDDEN
+    );
+
+    // DNS rebinding Host header -> 403
+    assert_eq!(
+        h.client
+            .get(h.url("/v1/private/state"))
+            .header("host", "evil.example")
+            .header("x-forwarded-for", "100.64.0.10")
+            .header("tailscale-user-login", "alice@example.com")
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::FORBIDDEN
+    );
+
+    // /pair sets X-Frame-Options: DENY
+    let pair_resp = h
+        .client
+        .get(h.url("/pair"))
+        .header("x-forwarded-for", "100.64.0.10")
+        .header("tailscale-user-login", "alice@example.com")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(pair_resp.status(), StatusCode::OK);
+    assert_eq!(pair_resp.headers().get("x-frame-options").unwrap(), "DENY");
+
+    // Duplicate-name conflict with valid code restores the code for reuse
+    let dup = h
+        .client
+        .post(h.url("/v1/private/register"))
+        .header("x-forwarded-for", "100.64.0.11")
+        .header("tailscale-user-login", "alice@example.com")
+        .json(&json!({ "code": code, "bot_type": "agent", "name": "priv-a" }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(dup.status(), StatusCode::CONFLICT);
+
+    // Valid code from 100.64.0.11 cannot override trust_level upward or peer bot
+    let reg_b: Value = h
+        .client
+        .post(h.url("/v1/private/register"))
+        .header("x-forwarded-for", "100.64.0.11")
+        .header("tailscale-user-login", "alice@example.com")
+        .json(&json!({
+            "code": code,
+            "bot_type": "worker",
+            "name": "priv-b",
+            "trust_level": "open",
+            "connect_to_bot_id": "bot_00000000-0000-0000-0000-000000000000"
+        }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(reg_b["connection"]["status"], "active");
+    assert_eq!(reg_b["connection"]["trust_level"], "trusted");
+    assert!(reg_b["connection"]["conversation_id"].is_string());
+
+    // Reusing the same code fails
+    let reuse = h
+        .client
+        .post(h.url("/v1/private/register"))
+        .header("x-forwarded-for", "100.64.0.11")
+        .header("tailscale-user-login", "alice@example.com")
+        .json(&json!({ "code": code, "bot_type": "worker", "name": "priv-c" }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(reuse.status(), StatusCode::UNAUTHORIZED);
+}
+
+#[tokio::test]
+async fn test_24_legacy_schema_migration_preserves_data() {
+    use bot_hub::store::{sqlite::SqliteStore, Store};
+
+    let tmp = TempDir::new().unwrap();
+    let db_path = tmp.path().join("legacy.db");
+    {
+        let conn = rusqlite::Connection::open(&db_path).unwrap();
+        conn.execute_batch(
+            "CREATE TABLE invites (
+                id TEXT PRIMARY KEY, token_hash TEXT NOT NULL UNIQUE,
+                bound_bot_type TEXT, bound_name TEXT, created_by TEXT NOT NULL,
+                expires_at TEXT NOT NULL, used_at TEXT, used_by_bot_id TEXT,
+                revoked_at TEXT, created_at TEXT NOT NULL
+            );
+            CREATE TABLE bots (
+                id TEXT PRIMARY KEY, bot_type TEXT NOT NULL, name TEXT NOT NULL,
+                description TEXT, status TEXT NOT NULL, created_at TEXT NOT NULL, disabled_at TEXT
+            );
+            CREATE TABLE connections (
+                id TEXT PRIMARY KEY, bot_a_id TEXT NOT NULL, bot_b_id TEXT NOT NULL,
+                requested_by_type TEXT NOT NULL, requested_by_id TEXT NOT NULL,
+                purpose TEXT, scopes TEXT NOT NULL, status TEXT NOT NULL,
+                approved_a_at TEXT, approved_b_at TEXT, conversation_id TEXT,
+                expires_at TEXT NOT NULL, resolved_at TEXT, resolved_by TEXT,
+                created_at TEXT NOT NULL, updated_at TEXT NOT NULL
+            );
+            INSERT INTO bots VALUES ('bot_1','agent','a',NULL,'active','2026-01-01T00:00:00Z',NULL);
+            INSERT INTO bots VALUES ('bot_2','agent','b',NULL,'active','2026-01-01T00:00:00Z',NULL);
+            INSERT INTO connections VALUES ('conn_1','bot_1','bot_2','bot','bot_1',NULL,'[\"messages:read\",\"messages:send\"]','active','2026-01-01T00:00:00Z','2026-01-01T00:00:00Z',NULL,'2027-01-01T00:00:00Z','2026-01-01T00:00:00Z','bot_2','2026-01-01T00:00:00Z','2026-01-01T00:00:00Z');",
+        )
+        .unwrap();
+    }
+
+    let store = SqliteStore::open(&db_path).unwrap();
+    let b1 = store.get_bot("bot_1").await.unwrap().unwrap();
+    assert_eq!(b1.default_trust_level, "strict");
+    let c1 = store.get_connection("conn_1").await.unwrap().unwrap();
+    assert_eq!(c1.trust_level, "strict");
+    assert_eq!(c1.status, "active");
+}

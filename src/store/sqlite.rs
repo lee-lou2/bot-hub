@@ -11,13 +11,15 @@ use crate::{
     crypto::{WrappedDek, SCHEME_ENVELOPE_V1},
     error::{AppError, AppResult},
     models::{
-        canonical_pair, is_expired, now_rfc3339, ApiKeyMeta, AuditLogRecord, AuthenticatedKey,
-        BotDirectoryEntry, BotRecord, ConnectionRecord, ConversationMemberView, ConversationRecord,
-        ConversationView, InboxEventRecord, InviteRecord, NewAuditLog, StoredMessage,
+        canonical_pair, is_expired, now_rfc3339, trust_rank, ApiKeyMeta, AuditLogRecord,
+        AuthenticatedKey, BotDirectoryEntry, BotRecord, ConnectionRecord, ConversationMemberView,
+        ConversationRecord, ConversationView, InboxEventRecord, InviteRecord, NewAuditLog,
+        StoredMessage, TRUST_STRICT,
     },
     store::{
         ApproveOutcome, CreateApiKeyInput, CreateConnectionInput, CreateInviteInput,
-        DisableBotOutcome, InsertMessageInput, InsertMessageOutcome, RegisterBotInput, Store,
+        DisableBotOutcome, InsertMessageInput, InsertMessageOutcome, RegisterBotDirectInput,
+        RegisterBotInput, Store,
     },
 };
 
@@ -35,7 +37,7 @@ impl SqliteStore {
                 tighten_dir_perms(parent)?;
             }
         }
-        let conn = Connection::open(path).map_err(|e| {
+        let mut conn = Connection::open(path).map_err(|e| {
             AppError::internal(format!("failed to open sqlite db {}: {e}", path.display()))
         })?;
         conn.pragma_update(None, "journal_mode", "WAL")
@@ -45,6 +47,26 @@ impl SqliteStore {
         conn.pragma_update(None, "busy_timeout", 5000)
             .map_err(db_err)?;
         conn.execute_batch(MIGRATIONS_SQL).map_err(db_err)?;
+        // Atomic additive column migrations for existing databases (preserves all rows).
+        {
+            let tx = conn
+                .transaction_with_behavior(TransactionBehavior::Immediate)
+                .map_err(db_err)?;
+            ensure_column(&tx, "invites", "default_trust_level", "TEXT")?;
+            ensure_column(
+                &tx,
+                "bots",
+                "default_trust_level",
+                "TEXT NOT NULL DEFAULT 'strict'",
+            )?;
+            ensure_column(
+                &tx,
+                "connections",
+                "trust_level",
+                "TEXT NOT NULL DEFAULT 'strict'",
+            )?;
+            tx.commit().map_err(db_err)?;
+        }
         tighten_sqlite_files(path)?;
         Ok(Self {
             conn: Arc::new(Mutex::new(conn)),
@@ -68,6 +90,29 @@ impl SqliteStore {
     }
 }
 
+fn ensure_column(conn: &Connection, table: &str, column: &str, col_def: &str) -> AppResult<()> {
+    let mut stmt = conn
+        .prepare(&format!("PRAGMA table_info({table})"))
+        .map_err(db_err)?;
+    let cols = stmt
+        .query_map([], |r| r.get::<_, String>(1))
+        .map_err(db_err)?
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(db_err)?;
+    drop(stmt);
+    if !cols.iter().any(|name| name == column) {
+        if let Err(err) = conn.execute(
+            &format!("ALTER TABLE {table} ADD COLUMN {column} {col_def}"),
+            [],
+        ) {
+            if !err.to_string().contains("duplicate column name") {
+                return Err(db_err(err));
+            }
+        }
+    }
+    Ok(())
+}
+
 fn tighten_sqlite_files(path: &Path) -> AppResult<()> {
     for suffix in ["", "-wal", "-shm"] {
         let p = PathBuf::from(format!("{}{suffix}", path.display()));
@@ -89,12 +134,13 @@ fn row_invite(row: &Row<'_>) -> rusqlite::Result<InviteRecord> {
         id: row.get(0)?,
         bound_bot_type: row.get(1)?,
         bound_name: row.get(2)?,
-        created_by: row.get(3)?,
-        expires_at: row.get(4)?,
-        used_at: row.get(5)?,
-        used_by_bot_id: row.get(6)?,
-        revoked_at: row.get(7)?,
-        created_at: row.get(8)?,
+        default_trust_level: row.get(3)?,
+        created_by: row.get(4)?,
+        expires_at: row.get(5)?,
+        used_at: row.get(6)?,
+        used_by_bot_id: row.get(7)?,
+        revoked_at: row.get(8)?,
+        created_at: row.get(9)?,
     })
 }
 
@@ -105,8 +151,9 @@ fn row_bot(row: &Row<'_>) -> rusqlite::Result<BotRecord> {
         name: row.get(2)?,
         description: row.get(3)?,
         status: row.get(4)?,
-        created_at: row.get(5)?,
-        disabled_at: row.get(6)?,
+        default_trust_level: row.get(5)?,
+        created_at: row.get(6)?,
+        disabled_at: row.get(7)?,
     })
 }
 
@@ -120,15 +167,16 @@ fn row_connection(row: &Row<'_>) -> rusqlite::Result<ConnectionRecord> {
         requested_by_id: row.get(4)?,
         purpose: row.get(5)?,
         scopes: parse_scopes(&scopes_raw),
-        status: row.get(7)?,
-        approved_a_at: row.get(8)?,
-        approved_b_at: row.get(9)?,
-        conversation_id: row.get(10)?,
-        expires_at: row.get(11)?,
-        resolved_at: row.get(12)?,
-        resolved_by: row.get(13)?,
-        created_at: row.get(14)?,
-        updated_at: row.get(15)?,
+        trust_level: row.get(7)?,
+        status: row.get(8)?,
+        approved_a_at: row.get(9)?,
+        approved_b_at: row.get(10)?,
+        conversation_id: row.get(11)?,
+        expires_at: row.get(12)?,
+        resolved_at: row.get(13)?,
+        resolved_by: row.get(14)?,
+        created_at: row.get(15)?,
+        updated_at: row.get(16)?,
     })
 }
 
@@ -165,10 +213,9 @@ fn row_message(row: &Row<'_>) -> rusqlite::Result<StoredMessage> {
     })
 }
 
-const SELECT_INVITE: &str = "SELECT id, bound_bot_type, bound_name, created_by, expires_at, used_at, used_by_bot_id, revoked_at, created_at FROM invites";
-const SELECT_BOT: &str =
-    "SELECT id, bot_type, name, description, status, created_at, disabled_at FROM bots";
-const SELECT_CONNECTION: &str = "SELECT id, bot_a_id, bot_b_id, requested_by_type, requested_by_id, purpose, scopes, status, approved_a_at, approved_b_at, conversation_id, expires_at, resolved_at, resolved_by, created_at, updated_at FROM connections";
+const SELECT_INVITE: &str = "SELECT id, bound_bot_type, bound_name, default_trust_level, created_by, expires_at, used_at, used_by_bot_id, revoked_at, created_at FROM invites";
+const SELECT_BOT: &str = "SELECT id, bot_type, name, description, status, default_trust_level, created_at, disabled_at FROM bots";
+const SELECT_CONNECTION: &str = "SELECT id, bot_a_id, bot_b_id, requested_by_type, requested_by_id, purpose, scopes, trust_level, status, approved_a_at, approved_b_at, conversation_id, expires_at, resolved_at, resolved_by, created_at, updated_at FROM connections";
 const SELECT_CONVERSATION: &str = "SELECT id, kind, connection_id, title, status, encryption_scheme, kek_id, wrapped_dek, dek_nonce, created_at, updated_at FROM conversations";
 const SELECT_MESSAGE: &str = "SELECT seq, id, conversation_id, sender_bot_id, reply_to, idempotency_key, encryption_scheme, key_id, nonce, ciphertext, aad_version, created_at FROM messages";
 
@@ -244,10 +291,23 @@ fn build_conversation_view(
         )
         .map_err(db_err)?;
 
+    let trust_level = match &conv.connection_id {
+        Some(cid) => conn
+            .query_row(
+                "SELECT trust_level FROM connections WHERE id = ?1",
+                params![cid],
+                |r| r.get::<_, String>(0),
+            )
+            .optional()
+            .map_err(db_err)?,
+        None => None,
+    };
+
     Ok(ConversationView {
         id: conv.id,
         kind: conv.kind,
         connection_id: conv.connection_id,
+        trust_level,
         title: conv.title,
         status: conv.status,
         encryption_scheme: conv.encryption_scheme,
@@ -276,13 +336,14 @@ impl Store for SqliteStore {
         self.with_conn(move |conn| {
             let now = now_rfc3339();
             conn.execute(
-                "INSERT INTO invites (id, token_hash, bound_bot_type, bound_name, created_by, expires_at, created_at)
-                 VALUES (?1, ?2, ?3, ?4, 'admin', ?5, ?6)",
+                "INSERT INTO invites (id, token_hash, bound_bot_type, bound_name, default_trust_level, created_by, expires_at, created_at)
+                 VALUES (?1, ?2, ?3, ?4, ?5, 'admin', ?6, ?7)",
                 params![
                     input.id,
                     input.token_hash,
                     input.bound_bot_type,
                     input.bound_name,
+                    input.default_trust_level,
                     input.expires_at,
                     now
                 ],
@@ -426,15 +487,20 @@ impl Store for SqliteStore {
                 ));
             }
 
+            let default_trust = invite
+                .default_trust_level
+                .as_deref()
+                .unwrap_or(TRUST_STRICT);
             let now = now_rfc3339();
             tx.execute(
-                "INSERT INTO bots (id, bot_type, name, description, status, created_at)
-                 VALUES (?1, ?2, ?3, ?4, 'active', ?5)",
+                "INSERT INTO bots (id, bot_type, name, description, status, default_trust_level, created_at)
+                 VALUES (?1, ?2, ?3, ?4, 'active', ?5, ?6)",
                 params![
                     input.bot_id,
                     input.bot_type,
                     input.name,
                     input.description,
+                    default_trust,
                     now
                 ],
             )
@@ -480,6 +546,77 @@ impl Store for SqliteStore {
                 ));
             }
 
+            let bot = tx
+                .query_row(
+                    &format!("{SELECT_BOT} WHERE id = ?1"),
+                    params![input.bot_id],
+                    row_bot,
+                )
+                .map_err(db_err)?;
+            tx.commit().map_err(db_err)?;
+            Ok(bot)
+        })
+        .await
+    }
+
+    async fn register_bot_direct(&self, input: RegisterBotDirectInput) -> AppResult<BotRecord> {
+        self.with_conn(move |conn| {
+            let tx = conn
+                .transaction_with_behavior(TransactionBehavior::Immediate)
+                .map_err(db_err)?;
+            let dup: Option<String> = tx
+                .query_row(
+                    "SELECT id FROM bots WHERE bot_type = ?1 AND name = ?2 LIMIT 1",
+                    params![input.bot_type, input.name],
+                    |r| r.get(0),
+                )
+                .optional()
+                .map_err(db_err)?;
+            if dup.is_some() {
+                return Err(AppError::conflict(
+                    "bot_already_exists",
+                    "a bot with the same bot_type and name already exists",
+                ));
+            }
+            let now = now_rfc3339();
+            tx.execute(
+                "INSERT INTO bots (id, bot_type, name, description, status, default_trust_level, created_at)
+                 VALUES (?1, ?2, ?3, ?4, 'active', ?5, ?6)",
+                params![
+                    input.bot_id,
+                    input.bot_type,
+                    input.name,
+                    input.description,
+                    input.default_trust_level,
+                    now
+                ],
+            )
+            .map_err(|e| match e {
+                rusqlite::Error::SqliteFailure(fe, _)
+                    if fe.code == rusqlite::ErrorCode::ConstraintViolation =>
+                {
+                    AppError::conflict(
+                        "bot_already_exists",
+                        "a bot with the same bot_type and name already exists",
+                    )
+                }
+                other => db_err(other),
+            })?;
+            let scopes_json = serde_json::to_string(&input.scopes)
+                .map_err(|e| AppError::internal(format!("failed to serialize scopes: {e}")))?;
+            tx.execute(
+                "INSERT INTO api_keys (id, bot_id, key_prefix, key_hash, scopes, created_at)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+                params![
+                    input.key_id,
+                    input.bot_id,
+                    input.key_prefix,
+                    input.key_hash,
+                    scopes_json,
+                    now
+                ],
+            )
+            .map_err(db_err)?;
             let bot = tx
                 .query_row(
                     &format!("{SELECT_BOT} WHERE id = ?1"),
@@ -691,7 +828,7 @@ impl Store for SqliteStore {
         self.with_conn(move |conn| {
             conn.query_row(
                 "SELECT k.id, k.scopes, k.expires_at, k.revoked_at,
-                        b.id, b.bot_type, b.name, b.description, b.status, b.created_at, b.disabled_at
+                        b.id, b.bot_type, b.name, b.description, b.status, b.default_trust_level, b.created_at, b.disabled_at
                  FROM api_keys k
                  JOIN bots b ON b.id = k.bot_id
                  WHERE k.key_hash = ?1",
@@ -709,8 +846,9 @@ impl Store for SqliteStore {
                             name: row.get(6)?,
                             description: row.get(7)?,
                             status: row.get(8)?,
-                            created_at: row.get(9)?,
-                            disabled_at: row.get(10)?,
+                            default_trust_level: row.get(9)?,
+                            created_at: row.get(10)?,
+                            disabled_at: row.get(11)?,
                         },
                     })
                 },
@@ -973,8 +1111,8 @@ impl Store for SqliteStore {
                 AppError::internal(format!("failed to serialize scopes: {e}"))
             })?;
             tx.execute(
-                "INSERT INTO connections (id, bot_a_id, bot_b_id, requested_by_type, requested_by_id, purpose, scopes, status, approved_a_at, approved_b_at, expires_at, created_at, updated_at)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, 'pending', ?8, ?9, ?10, ?11, ?11)",
+                "INSERT INTO connections (id, bot_a_id, bot_b_id, requested_by_type, requested_by_id, purpose, scopes, trust_level, status, approved_a_at, approved_b_at, expires_at, created_at, updated_at)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, 'pending', ?9, ?10, ?11, ?12, ?12)",
                 params![
                     input.id,
                     input.bot_a_id,
@@ -983,6 +1121,7 @@ impl Store for SqliteStore {
                     input.requested_by_id,
                     input.purpose,
                     scopes_json,
+                    input.trust_level,
                     approved_a,
                     approved_b,
                     input.expires_at,
@@ -1264,6 +1403,84 @@ impl Store for SqliteStore {
             let updated = fetch_connection_tx(&tx, &rec.id)?.unwrap();
             tx.commit().map_err(db_err)?;
             Ok(updated)
+        })
+        .await
+    }
+
+    async fn update_connection_trust_level(
+        &self,
+        conn_id: &str,
+        trust_level: &str,
+        allow_raise_active: bool,
+        actor_bot_id: Option<&str>,
+    ) -> AppResult<ConnectionRecord> {
+        let conn_id = conn_id.to_string();
+        let trust_level = trust_level.to_string();
+        let actor_bot = actor_bot_id.map(str::to_string);
+        self.with_conn(move |conn| {
+            let tx = conn
+                .transaction_with_behavior(TransactionBehavior::Immediate)
+                .map_err(db_err)?;
+            let rec = fetch_connection_tx(&tx, &conn_id)?
+                .ok_or_else(|| AppError::not_found("connection_not_found", "connection not found"))?;
+            let rec = expire_if_needed_tx(&tx, rec)?;
+            if rec.status != "pending" && rec.status != "active" {
+                return Err(AppError::conflict(
+                    "invalid_connection_state",
+                    format!("cannot update trust_level in status '{}'", rec.status),
+                ));
+            }
+            if let Some(ref bot_id) = actor_bot {
+                let is_a = rec.bot_a_id == *bot_id;
+                let is_b = rec.bot_b_id == *bot_id;
+                if !is_a && !is_b {
+                    return Err(AppError::forbidden(
+                        "not_connection_party",
+                        "only participating bots or admin can change trust_level",
+                    ));
+                }
+                let is_raise = trust_rank(&trust_level) > trust_rank(&rec.trust_level);
+                if is_raise && !allow_raise_active {
+                    return Err(AppError::forbidden(
+                        "admin_required_to_raise_trust",
+                        "bots may only lower trust_level; ask the admin to raise it or create a new connection",
+                    ));
+                }
+            }
+            let now = now_rfc3339();
+            tx.execute(
+                "UPDATE connections SET trust_level = ?1, updated_at = ?2 WHERE id = ?3",
+                params![trust_level, now, rec.id],
+            )
+            .map_err(db_err)?;
+            let updated = fetch_connection_tx(&tx, &rec.id)?.unwrap();
+            tx.commit().map_err(db_err)?;
+            Ok(updated)
+        })
+        .await
+    }
+
+    async fn list_pending_connections(&self) -> AppResult<Vec<ConnectionRecord>> {
+        self.with_conn(move |conn| {
+            let mut stmt = conn
+                .prepare(&format!(
+                    "{SELECT_CONNECTION} WHERE status = 'pending' ORDER BY created_at DESC LIMIT 100"
+                ))
+                .map_err(db_err)?;
+            let raw = stmt
+                .query_map([], row_connection)
+                .map_err(db_err)?
+                .collect::<Result<Vec<_>, _>>()
+                .map_err(db_err)?;
+            drop(stmt);
+            let mut out = Vec::new();
+            for rec in raw {
+                let rec = expire_if_needed_tx(conn, rec)?;
+                if rec.status == "pending" {
+                    out.push(rec);
+                }
+            }
+            Ok(out)
         })
         .await
     }

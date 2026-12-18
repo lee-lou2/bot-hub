@@ -11,7 +11,10 @@ use crate::{
     auth::{BotAuth, CallerAuth},
     error::{AppError, AppJson, AppResult},
     events::LiveEvent,
-    models::{canonical_pair, validate_connection_scopes, NewAuditLog},
+    models::{
+        canonical_pair, stricter_trust, validate_connection_scopes, validate_trust_level,
+        NewAuditLog,
+    },
     state::AppState,
     store::CreateConnectionInput,
 };
@@ -23,6 +26,7 @@ pub struct CreateConnectionReq {
     pub bot_b_id: Option<String>,
     pub purpose: Option<String>,
     pub scopes: Option<Vec<String>>,
+    pub trust_level: Option<String>,
     pub expires_in_secs: Option<i64>,
 }
 
@@ -104,6 +108,10 @@ pub async fn create_connection(
         }
     }
     let scopes = validate_connection_scopes(req.scopes)?;
+    let trust_level = match req.trust_level.as_deref() {
+        Some(raw) => validate_trust_level(raw)?,
+        None => stricter_trust(&bot_a.default_trust_level, &bot_b.default_trust_level).to_string(),
+    };
 
     let ttl = req
         .expires_in_secs
@@ -132,6 +140,7 @@ pub async fn create_connection(
             requested_by_id: req_id.clone(),
             purpose: purpose.map(str::to_string),
             scopes,
+            trust_level,
             pre_approve_a,
             pre_approve_b,
             expires_at,
@@ -145,6 +154,7 @@ pub async fn create_connection(
         "requested_by_type": rec.requested_by_type,
         "requested_by_id": rec.requested_by_id,
         "purpose": rec.purpose,
+        "trust_level": rec.trust_level,
     });
     if rec.approved_a_at.is_none() {
         let _ = state
@@ -453,6 +463,77 @@ pub async fn revoke_connection(
             target_type: Some("connection".to_string()),
             target_id: Some(rec.id.clone()),
             detail: Some(json!({ "conversation_id": rec.conversation_id })),
+        })
+        .await;
+
+    Ok(Json(json!({ "connection": rec })))
+}
+
+#[derive(Deserialize)]
+pub struct UpdateTrustLevelReq {
+    pub trust_level: String,
+}
+
+pub async fn update_trust_level(
+    caller: CallerAuth,
+    State(state): State<AppState>,
+    Path(conn_id): Path<String>,
+    AppJson(req): AppJson<UpdateTrustLevelReq>,
+) -> AppResult<Json<serde_json::Value>> {
+    let trust_level = validate_trust_level(&req.trust_level)?;
+    let (actor_type, actor_id, allow_raise_active, actor_bot_id) = match &caller {
+        CallerAuth::Admin => ("admin".to_string(), "admin".to_string(), true, None),
+        CallerAuth::Bot(b) => {
+            b.require_scope("connections:write")?;
+            (
+                "bot".to_string(),
+                b.bot.id.clone(),
+                false,
+                Some(b.bot.id.as_str()),
+            )
+        }
+    };
+    let rec = state
+        .store
+        .update_connection_trust_level(&conn_id, &trust_level, allow_raise_active, actor_bot_id)
+        .await?;
+
+    let payload = json!({
+        "connection_id": rec.id,
+        "conversation_id": rec.conversation_id,
+        "trust_level": rec.trust_level,
+        "updated_by": actor_id,
+    });
+    for recipient in [&rec.bot_a_id, &rec.bot_b_id] {
+        let _ = state
+            .store
+            .push_inbox_event(
+                recipient,
+                "connection.updated",
+                &rec.id,
+                rec.conversation_id.as_deref(),
+                &payload,
+            )
+            .await;
+    }
+    if let Some(ref conv_id) = rec.conversation_id {
+        state.events.publish(
+            conv_id,
+            LiveEvent {
+                event_type: "connection.updated".to_string(),
+                id: format!("evt_{}", Uuid::new_v4()),
+                data: payload,
+            },
+        );
+    }
+    state
+        .record_audit(NewAuditLog {
+            actor_type,
+            actor_id: Some(actor_id),
+            action: "connection.trust_level_updated".to_string(),
+            target_type: Some("connection".to_string()),
+            target_id: Some(rec.id.clone()),
+            detail: Some(json!({ "trust_level": rec.trust_level })),
         })
         .await;
 

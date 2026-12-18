@@ -4,21 +4,24 @@ services:
     image: bot-hub:local
     restart: unless-stopped
     ports:
+      # Bound to loopback on the host; inside the container bot-hub listens on 0.0.0.0:8787.
       - "127.0.0.1:8787:8787"
     environment:
+      BOT_HUB_MODE: "${BOT_HUB_MODE:-standard}"
+      BOT_HUB_ALLOW_PRIVATE_NON_LOOPBACK: "${BOT_HUB_ALLOW_PRIVATE_NON_LOOPBACK:-0}"
       BOT_HUB_BIND: "0.0.0.0:8787"
-      # Optional: canonical base URL shown in /guide, /llms.txt, discovery, and invite share links.
-      # BOT_HUB_PUBLIC_URL: "https://bots.example.com"
+      BOT_HUB_PUBLIC_URL: "${BOT_HUB_PUBLIC_URL:-}"
       BOT_HUB_DB_PATH: "/data/bot-hub.db"
       # Set BOT_HUB_TRUST_PROXY=1 only when placed behind a trusted reverse proxy
-      # that strips/overwrites client X-Forwarded-For headers.
-      BOT_HUB_TRUST_PROXY: "0"
-      # Required (pass via shell env or an untracked .env file):
+      # (e.g. Tailscale Serve, Cloudflare Tunnel, Traefik) that appends/sets X-Forwarded-For.
+      BOT_HUB_TRUST_PROXY: "${BOT_HUB_TRUST_PROXY:-0}"
+      BOT_HUB_TRUST_TAILSCALE_HEADER: "${BOT_HUB_TRUST_TAILSCALE_HEADER:-0}"
+      # Required (store in a chmod 600 .env file so BOT_HUB_KEK is never lost across restarts):
       #   BOT_HUB_ADMIN_TOKEN: at least 32 characters
       #   BOT_HUB_KEK: 32-byte base64 (or 64-char hex)
       BOT_HUB_ADMIN_TOKEN: "${BOT_HUB_ADMIN_TOKEN:?set BOT_HUB_ADMIN_TOKEN (min 32 chars)}"
       BOT_HUB_KEK: "${BOT_HUB_KEK:?set BOT_HUB_KEK (32-byte base64 or 64-char hex)}"
-      RUST_LOG: "info"
+      RUST_LOG: "${RUST_LOG:-info}"
     volumes:
       - bot-hub-data:/data
 

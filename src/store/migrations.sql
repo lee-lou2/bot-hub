@@ -3,6 +3,7 @@ CREATE TABLE IF NOT EXISTS invites (
     token_hash TEXT NOT NULL UNIQUE,
     bound_bot_type TEXT,
     bound_name TEXT,
+    default_trust_level TEXT,
     created_by TEXT NOT NULL,
     expires_at TEXT NOT NULL,
     used_at TEXT,
@@ -17,6 +18,7 @@ CREATE TABLE IF NOT EXISTS bots (
     name TEXT NOT NULL,
     description TEXT,
     status TEXT NOT NULL,
+    default_trust_level TEXT NOT NULL DEFAULT 'strict',
     created_at TEXT NOT NULL,
     disabled_at TEXT
 );
@@ -66,6 +68,7 @@ CREATE TABLE IF NOT EXISTS connections (
     requested_by_id TEXT NOT NULL,
     purpose TEXT,
     scopes TEXT NOT NULL,
+    trust_level TEXT NOT NULL DEFAULT 'strict',
     status TEXT NOT NULL,
     approved_a_at TEXT,
     approved_b_at TEXT,

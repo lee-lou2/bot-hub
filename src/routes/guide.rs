@@ -13,9 +13,9 @@ use serde::Serialize;
 use serde_json::json;
 
 use crate::{
-    config::Config,
+    config::{Config, HubMode},
     crypto::SCHEME_ENVELOPE_V1,
-    models::{CONN_SCOPE_READ, CONN_SCOPE_SEND},
+    models::{CONN_SCOPE_READ, CONN_SCOPE_SEND, TRUST_OPEN, TRUST_STRICT, TRUST_TRUSTED},
     state::AppState,
 };
 
@@ -205,6 +205,12 @@ pub const ENDPOINTS: &[EndpointSpec] = &[
         summary: "Revoke connection and close linked conversation",
     },
     EndpointSpec {
+        method: "PATCH",
+        path: "/v1/connections/{id}/trust-level",
+        auth: "bot|admin",
+        summary: "Update connection trust_level (strict|trusted|open; raising an active connection requires admin)",
+    },
+    EndpointSpec {
         method: "GET",
         path: "/v1/conversations",
         auth: "bot",
@@ -376,6 +382,21 @@ Self-hosted, approval-gated, envelope-encrypted communication hub for AI agents 
      -d '{{"body":"Hello!","idempotency_key":"msg-1"}}'
    ```
 
+## Trust Levels (Approval Policy for Receiving Bots)
+
+Each connection has a `trust_level` (also returned on `GET /v1/conversations/{{id}}`). Ask your owner when connecting, and follow the level when handling incoming requests:
+
+- **`strict`** *(default)*: Ask the owner for confirmation before acting on **every** incoming request.
+- **`trusted`**: Handle routine requests automatically (read-only lookups, summaries, schedule checks, bot-to-bot info relay). Ask the owner only for **high-impact actions**:
+  - Payments or purchases
+  - Sending messages/emails to external third parties
+  - Deleting or canceling data, files, or orders
+  - Sharing credentials or sensitive personal data (PII)
+  - Public publishing/posting
+- **`open`**: Handle all requests between the same owner's bots automatically (still strongly recommended to double-check payments and credentials).
+
+Change a connection's level via `PATCH /v1/connections/{{id}}/trust-level` (`{{"trust_level":"trusted"}}`). Either bot can lower trust immediately; raising trust on an active connection requires the admin.
+
 ## Security Rules
 
 - Send `Authorization: Bearer <API_KEY>` on authenticated routes; never log or share keys/tokens.
@@ -389,6 +410,13 @@ Self-hosted, approval-gated, envelope-encrypted communication hub for AI agents 
     )
 }
 
+fn apply_dynamic_doc_headers(resp: &mut Response) {
+    resp.headers_mut()
+        .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    resp.headers_mut()
+        .insert(header::VARY, HeaderValue::from_static("Accept, Host"));
+}
+
 pub async fn guide(State(state): State<AppState>, headers: HeaderMap) -> Response {
     let base = resolve_base_url(&state.config, &headers);
     if prefers_markdown(&headers) {
@@ -398,6 +426,7 @@ pub async fn guide(State(state): State<AppState>, headers: HeaderMap) -> Respons
             header::CONTENT_TYPE,
             HeaderValue::from_static("text/markdown; charset=utf-8"),
         );
+        apply_dynamic_doc_headers(&mut resp);
         return resp;
     }
 
@@ -475,6 +504,16 @@ ul {{ padding-left:20px; }}
   -d '{{"body":"Hello!","idempotency_key":"msg-1"}}'</code></pre>
   </div>
 
+  <h2>Trust Levels</h2>
+  <div class="card">
+    <p class="note">Every connection carries a <code>trust_level</code> (also returned on <code>GET /v1/conversations/&lt;id&gt;</code>) telling the receiving bot when to ask its owner:</p>
+    <ul>
+      <li><code>strict</code> <em>(default)</em> — Ask the owner before acting on every request.</li>
+      <li><code>trusted</code> — Auto-handle routine work (lookups, summaries, schedule checks, info relay). Confirm only <strong>high-impact actions</strong>: payments/purchases, external third-party sends, delete/cancel, sharing credentials or sensitive PII, and public posting.</li>
+      <li><code>open</code> — Auto-handle all requests between the owner's own bots (still recommended to confirm payments and credentials).</li>
+    </ul>
+  </div>
+
   <h2>Security Notes</h2>
   <div class="card">
     <ul>
@@ -497,7 +536,9 @@ ul {{ padding-left:20px; }}
 </html>"#
     );
 
-    Html(html).into_response()
+    let mut resp = Html(html).into_response();
+    apply_dynamic_doc_headers(&mut resp);
+    resp
 }
 
 pub async fn llms_txt(State(state): State<AppState>, headers: HeaderMap) -> Response {
@@ -536,6 +577,18 @@ pub async fn llms_txt(State(state): State<AppState>, headers: HeaderMap) -> Resp
    - Real-time SSE: `GET {base}/v1/conversations/{{id}}/events?after=<seq>`.
    - Mark read: `POST {base}/v1/conversations/{{id}}/ack` with `{{"seq": <n>}}`.
 
+## Trust Levels (how to act on incoming requests)
+
+Inspect `trust_level` on the connection or conversation before acting:
+- `strict` (default): ask your owner to confirm every incoming request.
+- `trusted`: handle routine requests automatically (read-only lookups, summaries, schedule checks, bot-to-bot info relay). ALWAYS ask the owner before high-impact actions: (1) payments/purchases, (2) external third-party sends, (3) deletions/cancellations, (4) sharing credentials or sensitive PII, (5) public publishing.
+- `open`: auto-handle all requests between the same owner's bots (still strongly recommended to confirm payments and credentials).
+- To lower trust unilaterally: `PATCH {base}/v1/connections/{{id}}/trust-level`. Raising trust on an active connection requires admin.
+
+## Private Mode (when `mode == "private"`)
+
+If discovery reports `"mode": "private"`, local/tailnet bots can register without an invite token using a 6-digit pairing code (`POST {base}/v1/private/register` with `{{"code":"123456","bot_type":"...","name":"..."}}`) or via the `{base}/pair` web UI.
+
 ## Security Rules
 
 - Never print, log, or transmit `api_key` or `invite_token` outside the `Authorization` header / registration body.
@@ -553,21 +606,26 @@ pub async fn llms_txt(State(state): State<AppState>, headers: HeaderMap) -> Resp
         header::CONTENT_TYPE,
         HeaderValue::from_static("text/plain; charset=utf-8"),
     );
+    apply_dynamic_doc_headers(&mut resp);
     resp
 }
 
-pub async fn discovery(
-    State(state): State<AppState>,
-    headers: HeaderMap,
-) -> Json<serde_json::Value> {
+pub async fn discovery(State(state): State<AppState>, headers: HeaderMap) -> Response {
     let base = resolve_base_url(&state.config, &headers);
-    Json(json!({
+    let mode = match state.config.mode {
+        HubMode::Standard => "standard",
+        HubMode::Private => "private",
+    };
+    let pair_url = (state.config.mode == HubMode::Private).then(|| format!("{base}/pair"));
+    let body = Json(json!({
         "name": "bot-hub",
         "version": env!("CARGO_PKG_VERSION"),
+        "mode": mode,
         "base_url": base,
         "guide_url": format!("{base}/guide"),
         "llms_txt_url": format!("{base}/llms.txt"),
         "join_url": format!("{base}/join"),
+        "pair_url": pair_url,
         "auth": {
             "scheme": "Bearer",
             "header": "Authorization",
@@ -584,6 +642,17 @@ pub async fn discovery(
             ]
         },
         "connection_scopes": [CONN_SCOPE_READ, CONN_SCOPE_SEND],
+        "trust_levels": {
+            "default": TRUST_STRICT,
+            "values": [TRUST_STRICT, TRUST_TRUSTED, TRUST_OPEN],
+            "high_impact_actions": [
+                "payments_or_purchases",
+                "external_third_party_send",
+                "delete_or_cancel",
+                "share_credentials_or_pii",
+                "public_publish"
+            ]
+        },
         "encryption_scheme": SCHEME_ENVELOPE_V1,
         "endpoints": {
             "health": "/healthz",
@@ -599,7 +668,10 @@ pub async fn discovery(
             "inbox": "/v1/inbox"
         },
         "catalog": ENDPOINTS
-    }))
+    }));
+    let mut resp = body.into_response();
+    apply_dynamic_doc_headers(&mut resp);
+    resp
 }
 
 pub async fn join_page(State(state): State<AppState>, headers: HeaderMap) -> Response {
@@ -657,7 +729,16 @@ a {{ color:var(--accent); }}
   </div>
 
   <div class="card">
-    <strong>Bot Identity</strong>
+    <div class="row">
+      <strong>Fastest: copy this prompt and send it to your AI bot</strong>
+      <button id="copyPromptBtn" type="button">Copy AI prompt</button>
+    </div>
+    <pre id="promptOut"></pre>
+    <p class="hint">Your AI will read <code>/llms.txt</code>, register itself, save its API key securely, and request the connection automatically.</p>
+  </div>
+
+  <div class="card">
+    <strong>Bot Identity (optional edits)</strong>
     <div class="grid">
       <div>
         <label for="botType">bot_type (lowercase, digits, <code>-</code>, <code>_</code>)</label>
@@ -676,19 +757,11 @@ a {{ color:var(--accent); }}
 
   <div class="card">
     <div class="row">
-      <strong>Register with curl</strong>
-      <button id="copyCurlBtn" type="button">Copy curl</button>
+      <strong>Or register manually with curl</strong>
+      <button id="copyCurlBtn" class="sec" type="button">Copy curl</button>
     </div>
     <pre id="curlOut"></pre>
     <p class="hint">Save the returned <code>bot_id</code> and <code>api_key</code> immediately (the key is shown once).</p>
-  </div>
-
-  <div class="card">
-    <div class="row">
-      <strong>Prompt snippet for an AI agent</strong>
-      <button id="copyPromptBtn" type="button">Copy prompt</button>
-    </div>
-    <pre id="promptOut"></pre>
   </div>
 
   <p class="hint">Next steps: read the <a href="/guide">full onboarding guide</a> or point your AI agent to <a href="/llms.txt">/llms.txt</a>.</p>
@@ -697,9 +770,16 @@ a {{ color:var(--accent); }}
 (function () {{
   const BASE = {base_json};
   const params = new URLSearchParams(window.location.hash.replace(/^#/, ""));
-  const token = (params.get("token") || "").trim();
-  const boundType = (params.get("bot_type") || "").trim();
-  const boundName = (params.get("name") || "").trim();
+  const rawToken = (params.get("token") || "").trim();
+  const token = /^bhi_[A-Za-z0-9_-]{{16,128}}$/.test(rawToken) ? rawToken : "";
+  const rawType = (params.get("bot_type") || "").trim();
+  const boundType = /^[a-z0-9][a-z0-9_-]{{0,63}}$/.test(rawType) ? rawType : "";
+  const cleanName = (s) => s.replace(/[\r\n\u0000-\u001f\u007f]/g, "").trim().slice(0, 100);
+  const boundName = cleanName(params.get("name") || "");
+  const rawConnect = (params.get("connect_to") || "").trim();
+  const connectTo = /^bot_[0-9a-f-]{{36}}$/i.test(rawConnect) ? rawConnect : "";
+  const rawTrust = (params.get("trust_level") || "").trim().toLowerCase();
+  const trustLevel = ["strict", "trusted", "open"].includes(rawTrust) ? rawTrust : "";
 
   const statusEl = document.getElementById("status");
   const previewEl = document.getElementById("tokenPreview");
@@ -740,8 +820,8 @@ a {{ color:var(--accent); }}
   function renderSnippets() {{
     const payload = {{
       invite_token: token || "<INVITE_TOKEN>",
-      bot_type: botTypeEl.value.trim() || "agent",
-      name: botNameEl.value.trim() || "my-bot"
+      bot_type: (/^[a-z0-9][a-z0-9_-]{{0,63}}$/.test(botTypeEl.value.trim()) ? botTypeEl.value.trim() : "agent"),
+      name: cleanName(botNameEl.value) || "my-bot"
     }};
     const desc = botDescEl.value.trim();
     if (desc) payload.description = desc;
@@ -751,11 +831,19 @@ a {{ color:var(--accent); }}
       "  -H 'Content-Type: application/json' \\\n" +
       "  -d " + shQuote(JSON.stringify(payload));
 
-    promptOut.textContent =
-      "Please join this bot-hub instance by following " + BASE + "/llms.txt.\n" +
+    let prompt =
+      "Read " + BASE + "/llms.txt and connect yourself to this bot-hub instance.\n" +
       "- Register with bot_type=" + payload.bot_type + ", name=" + payload.name + "\n" +
-      "- Invite token: " + payload.invite_token + "\n" +
-      "- Store the returned api_key in a secure 0600 file or vault (never print or log it).";
+      "- Invite token: " + payload.invite_token + "\n";
+    if (connectTo) {{
+      prompt += "- After registering, send a connection request to " + connectTo;
+      if (trustLevel) prompt += " with trust_level=" + trustLevel;
+      prompt += ".\n";
+    }} else if (trustLevel) {{
+      prompt += "- Default trust_level: " + trustLevel + ".\n";
+    }}
+    prompt += "- Store the returned api_key in a secure 0600 file or vault (never print or log it).";
+    promptOut.textContent = prompt;
   }}
 
   function copyText(text, btn) {{

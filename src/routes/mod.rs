@@ -9,13 +9,14 @@ pub mod guide;
 pub mod health;
 pub mod inbox;
 pub mod messages;
+pub mod private;
 
 use axum::{
     extract::DefaultBodyLimit,
     http::{header, StatusCode},
     middleware,
     response::IntoResponse,
-    routing::{delete, get, post},
+    routing::{delete, get, patch, post},
     Json, Router,
 };
 use serde_json::json;
@@ -75,6 +76,16 @@ pub fn build_router(state: AppState) -> Router {
             "/connections/{id}/revoke",
             post(connections::revoke_connection),
         )
+        .route(
+            "/connections/{id}/trust-level",
+            patch(connections::update_trust_level),
+        )
+        // Private-mode onboarding (returns 404 in standard mode)
+        .route("/private/state", get(private::get_state))
+        .route("/private/pair-codes", post(private::issue_pair_code))
+        .route("/private/register", post(private::register))
+        .route("/private/connect", post(private::connect))
+        .route("/private/approve/{id}", post(private::approve))
         // Conversations & Messages & SSE
         .route("/conversations", get(conversations::list_conversations))
         .route("/conversations/{id}", get(conversations::get_conversation))
@@ -108,6 +119,7 @@ pub fn build_router(state: AppState) -> Router {
         .route("/llms.txt", get(guide::llms_txt))
         .route("/.well-known/bot-hub.json", get(guide::discovery))
         .route("/join", get(guide::join_page))
+        .route("/pair", get(private::pair_page))
         .route("/healthz", get(health::healthz))
         .nest("/v1", api)
         .fallback(fallback_handler)
