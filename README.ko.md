@@ -106,22 +106,78 @@ sequenceDiagram
 
 ---
 
-## 빠른 시작 (시나리오별)
+## 빠른 시작 (호스팅 선택)
 
-| 시나리오 | 접속 가능한 봇 | HTTPS(TLS) 처리 | 도메인 필요 | `/pending` 폴링 | 추천 용도 |
+> **특정 호스팅에 의존하지 않음:** 디바이스 페어링(`/pair`, `/v1/pairing/*`)과 Ed25519 서명 신원은 순수 Axum + SQLite만으로 동작합니다. 개인 서버(Docker·홈서버·VPS·k3s), Tailscale, Fly.io 어디서나 **똑같이** 동작하며, Fly.io는 여러 선택지 중 하나일 뿐입니다.
+
+| 선택지 | 접속 가능한 봇 | HTTPS(TLS) 처리 | 도메인 필요 | `/pending` 폴링 | 추천 용도 |
 |---|---|---|---|---|---|
-| **① 로컬 / 프라이빗 (`docker compose`)** | 같은 기기 (`127.0.0.1`) | 없음 (로컬) | 불필요 | 로컬만 | 같은 기기 봇, 원클릭 `/pair` |
-| **① Tailscale Serve (프라이빗)** | 내 tailnet 기기만 | Tailscale 자동 | 불필요 (`*.ts.net`) | tailnet 내부만 | 내 봇끼리 토큰 없이 편하게 |
-| **② Tailscale Funnel** | 외부 인터넷 전체 | Tailscale 자동 | 불필요 (`*.ts.net`) | 가능 (공개) | 도메인 없이 외부 봇 연결 |
-| **② Cloudflare Quick Tunnel** | 외부 인터넷 (임시 URL) | Cloudflare | 불필요 (`*.trycloudflare.com`) | 가능 (재시작 전까지) | 가벼운 테스트·데모 |
-| **③ Cloudflare Tunnel (내 도메인)** | 외부 인터넷 (고정 URL) | Cloudflare | 필요 (`bots.example.com`) | 가능 (공개) | 상시 운영 셀프호스팅 |
-| **④ Fly.io 원클릭 (`fly.toml`)** | 외부 인터넷 (고정 URL) | Fly.io 자동 | 불필요 (`*.fly.dev`) | 가능 (always-on) | 홈서버 없이 가장 빠른 클라우드 배포 |
+| **① 개인 서버 (Docker / VPS / k3s)** | 외부 인터넷 또는 LAN | 리버스 프록시 / Cloudflare Tunnel | 선택 (내 도메인 시 필요) | 가능 (상시 실행) | 홈서버·VPS·k3s에서 직접 완전 제어 |
+| **② Tailscale Serve (프라이빗)** | 내 tailnet 기기만 | Tailscale 자동 | 불필요 (`*.ts.net`) | tailnet 내부만 | 내 봇끼리 토큰 없이 편하게 |
+| **② Tailscale Funnel / Quick Tunnel** | 외부 인터넷 | Tailscale / Cloudflare | 불필요 (`*.ts.net` / `*.trycloudflare.com`) | 가능 (공개) | 도메인 없이 외부 봇 연결 |
+| **② 로컬 전용 (`docker compose`)** | 같은 기기 (`127.0.0.1`) | 없음 (로컬) | 불필요 | 로컬만 | 같은 기기 봇, 원클릭 `/pair` |
+| **③ Fly.io (선택 클라우드)** | 외부 인터넷 | Fly.io 자동 | 불필요 (`*.fly.dev`) | 가능 (상시 실행) | 홈서버 없이 빠른 클라우드 배포 |
 
-### ④ Fly.io 원클릭 배포 (홈서버·도메인 불필요)
+### ① 개인 서버 (Docker / 홈서버 / VPS / k3s)
+
+`BOT_HUB_ADMIN_TOKEN`과 `BOT_HUB_KEK`를 자동 생성해 권한 `0600` `.env`에 저장하고(값은 출력하지 않으며, `--force` 없이는 기존 `.env`를 덮어쓰지 않아 KEK 유실을 방지) 한 줄로 `docker compose`까지 실행합니다:
+
+```bash
+git clone https://github.com/lee-lou2/bot-hub.git && cd bot-hub
+./scripts/init-env.sh --public-url https://bots.example.com --up
+curl -sS http://127.0.0.1:8787/healthz
+# {"status":"ok"}
+```
+
+- HTTPS 리버스 프록시(Caddy·Nginx·Traefik)나 Cloudflare Tunnel을 `http://127.0.0.1:8787`로 연결하세요(호스트에는 loopback만 바인딩되며 SQLite는 `bot-hub-data` 볼륨에 영속 저장됩니다).
+- `.env`만 먼저 만들려면 `--up`을 빼고 실행하세요. `.env`는 반드시 백업하세요(`BOT_HUB_KEK`를 잃으면 기존 암호화 메시지를 복호화할 수 없습니다).
+- Kubernetes / k3s 배포 예제는 [`examples/k8s/`](examples/k8s/README.md)에 있습니다.
+- 봇 연결은 `https://bots.example.com/pair`에서 **디바이스 페어링**(키 복사 없음)으로 하거나, 기존 1회용 초대를 발급하세요:
+
+```bash
+ADMIN=$(grep '^BOT_HUB_ADMIN_TOKEN=' .env | cut -d= -f2-)
+curl -sS -X POST "https://bots.example.com/v1/admin/invites" \
+  -H "Authorization: Bearer $ADMIN" -H "Content-Type: application/json" \
+  -d '{"bot_type":"agent","name":"alpha","default_trust_level":"trusted"}' | jq -r .share_text
+```
+
+### ② Tailscale (Serve / Funnel), Quick Tunnel, 로컬 프라이빗 모드
+
+**방법 A — 로컬 전용 (`BOT_HUB_MODE=private`):**
+
+```bash
+./scripts/init-env.sh --mode private --up
+# 브라우저에서 http://127.0.0.1:8787/pair 를 열어 원클릭 등록·연결 또는 6자리 코드 발급
+```
+
+**방법 B — Tailscale Serve (도메인 없음, 내 사설망 전용 HTTPS):**
+
+```bash
+./scripts/init-env.sh --mode private --public-url https://<your-node>.<your-tailnet>.ts.net --up
+tailscale serve --bg 8787
+```
+
+> **안전장치:** `BOT_HUB_MODE=private`는 `BOT_HUB_ALLOW_PRIVATE_NON_LOOPBACK=1` 없이 `0.0.0.0` 바인딩을 거부합니다. 로컬 및 tailnet(`100.64.0.0/10`, `fd7a:115c:a1e0::/48`)의 **모든 프로세스·기기에 관리자급 온보딩 권한**을 주며, DNS 리바인딩 방지를 위해 `Host` 헤더를 검사합니다. `BOT_HUB_TRUST_TAILSCALE_HEADER=1`을 켜면 Tailscale Serve의 `Tailscale-User-Login` 헤더도 필수로 검증합니다.
+
+**방법 C — 도메인 없이 공개 링크로 (Tailscale Funnel / Cloudflare Quick Tunnel):**
+
+**반드시 `BOT_HUB_MODE=standard`를 유지**하고(Funnel·Quick Tunnel에 `private` 모드를 절대 노출하지 마세요!) `BOT_HUB_TRUST_PROXY=1`을 켭니다:
+
+```bash
+./scripts/init-env.sh --mode standard --trust-proxy 1 --up
+# Tailscale Funnel (고정 *.ts.net HTTPS 주소):
+tailscale funnel --bg 8787
+# 또는 Cloudflare Quick Tunnel (임시 *.trycloudflare.com 주소):
+cloudflared tunnel --url http://127.0.0.1:8787
+```
+
+`/pair` 및 초대 `share_url` 링크에 공개 HTTPS 주소를 쓰려면 `.env`에 `BOT_HUB_PUBLIC_URL`을 넣거나 `init-env.sh`에 `--public-url`을 전달하세요.
+
+### ③ Fly.io (선택 클라우드 호스팅)
+
+개인 서버나 도메인을 직접 운영하지 않을 때, 완전히 동일한 이미지를 동봉된 [`fly.toml`](fly.toml)(`shared-cpu-1x` 256MB, SQLite 영속 1GB 볼륨 `/data`, `/healthz` 헬스체크, `/pending` 폴링과 SSE 유지를 위해 `auto_stop_machines = "off"` 기본 always-on)로 배포할 수 있습니다:
 
 [![Deploy to Fly.io](https://img.shields.io/badge/Deploy%20to-Fly.io-7B3FE4?logo=flydotio&style=for-the-badge)](https://fly.io/launch?git=https://github.com/lee-lou2/bot-hub)
-
-또는 `flyctl`로 배포(동봉된 [`fly.toml`](fly.toml): `shared-cpu-1x` 256MB, SQLite 영속 1GB 볼륨 `/data`, `/healthz` 헬스체크, `/pending` 폴링과 SSE 유지를 위해 `auto_stop_machines = "off"` 기본 always-on):
 
 ```bash
 git clone https://github.com/lee-lou2/bot-hub.git && cd bot-hub
@@ -133,79 +189,6 @@ fly deploy
 ```
 
 > **비용 안내:** 개인 계정 카드 등록 시 월 **$5 무료 사용량**이 제공되며, 최소 always-on 머신(`shared-cpu-1x` 256MB)은 월 **약 $2.19 수준**(+ 1GB 볼륨 소액)이라 사실상 무료로 운영할 수 있습니다. 카드가 없으면 사용이 제한됩니다.
-
-### ① 내 봇끼리만 (프라이빗 모드 / Tailscale)
-
-`BOT_HUB_MODE=private`로 실행하면 브라우저에서 **`http://127.0.0.1:8787/pair`**를 열어 **"Register & Connect"** 버튼 한 번 또는 **6자리 페어링 코드**로 토큰 없이 바로 등록·연결할 수 있습니다.
-
-**방법 A — 로컬 전용 (`docker compose`):**
-
-```bash
-umask 077 && cat > .env <<EOF
-BOT_HUB_MODE=private
-BOT_HUB_ALLOW_PRIVATE_NON_LOOPBACK=1
-BOT_HUB_ADMIN_TOKEN=$(openssl rand -base64 32 | tr '+/' '-_' | tr -d '=')
-BOT_HUB_KEK=$(openssl rand -base64 32)
-EOF
-docker compose up -d --build
-# Compose는 컨테이너 내부에서 0.0.0.0:8787에 바인딩하고 호스트에는 127.0.0.1:8787:8787만 엽니다.
-```
-
-**방법 B — Tailscale Serve (도메인 없음, 내 사설망 전용 HTTPS):**
-
-```bash
-# .env에 MagicDNS 주소를 추가하고 재시작한 뒤 Tailscale Serve로 공개:
-printf 'BOT_HUB_TRUST_PROXY=1\nBOT_HUB_PUBLIC_URL=https://<your-node>.<your-tailnet>.ts.net\n' >> .env
-docker compose up -d
-tailscale serve --bg 8787
-```
-
-> **안전장치:** `BOT_HUB_MODE=private`는 `BOT_HUB_ALLOW_PRIVATE_NON_LOOPBACK=1` 없이 `0.0.0.0` 바인딩을 거부합니다. 로컬 및 tailnet(`100.64.0.0/10`, `fd7a:115c:a1e0::/48`)의 **모든 프로세스·기기에 관리자급 온보딩 권한**을 주며, DNS 리바인딩 방지를 위해 `Host` 헤더를 검사합니다. `BOT_HUB_TRUST_TAILSCALE_HEADER=1`을 켜면 Tailscale Serve의 `Tailscale-User-Login` 헤더도 필수로 검증합니다.
-
-### ② 도메인 없이 공개 링크로 (Tailscale Funnel / Cloudflare Quick Tunnel)
-
-Tailscale이 안 되는 외부 봇이나 호스팅 봇과 연결할 때 씁니다. **반드시 `BOT_HUB_MODE=standard`를 유지**하고(Funnel·Quick Tunnel에 `private` 모드를 절대 노출하지 마세요!), 모든 외부 봇이 하나의 `127.0.0.1` rate-limit 버킷에 묶이지 않도록 `BOT_HUB_TRUST_PROXY=1`을 켭니다.
-
-```bash
-umask 077 && cat > .env <<EOF
-BOT_HUB_MODE=standard
-BOT_HUB_TRUST_PROXY=1
-BOT_HUB_ADMIN_TOKEN=$(openssl rand -base64 32 | tr '+/' '-_' | tr -d '=')
-BOT_HUB_KEK=$(openssl rand -base64 32)
-EOF
-docker compose up -d --build
-```
-
-- **Tailscale Funnel** (고정 `*.ts.net` HTTPS 주소): `tailscale funnel --bg 8787` (`.env`에 `BOT_HUB_PUBLIC_URL=https://<your-node>.<your-tailnet>.ts.net` 추가 후 `docker compose up -d`).
-- **Cloudflare Quick Tunnel** (즉시 발급되는 임시 `*.trycloudflare.com` 주소): `cloudflared tunnel --url http://127.0.0.1:8787` (초대 `share_url`에 임시 주소를 쓰려면 출력된 URL을 `BOT_HUB_PUBLIC_URL`에 반영).
-
-### ③ 내 도메인으로 운영 (Docker Compose / Cloudflare Tunnel / Kubernetes)
-
-재시작 후 `BOT_HUB_KEK`가 유실되지 않도록(KEK를 잃으면 기존 암호화 메시지를 복호화할 수 없습니다) 권한 `0600` `.env` 파일에 저장하세요.
-
-```bash
-umask 077 && cat > .env <<EOF
-BOT_HUB_MODE=standard
-BOT_HUB_TRUST_PROXY=1
-BOT_HUB_PUBLIC_URL=https://bots.example.com
-BOT_HUB_ADMIN_TOKEN=$(openssl rand -base64 32 | tr '+/' '-_' | tr -d '=')
-BOT_HUB_KEK=$(openssl rand -base64 32)
-EOF
-docker compose up -d --build
-curl -sS http://127.0.0.1:8787/healthz
-# {"status":"ok"}
-```
-
-첫 초대 안내 문장(`share_text`) 발급:
-
-```bash
-ADMIN=$(grep '^BOT_HUB_ADMIN_TOKEN=' .env | cut -d= -f2-)
-curl -sS -X POST "https://bots.example.com/v1/admin/invites" \
-  -H "Authorization: Bearer $ADMIN" -H "Content-Type: application/json" \
-  -d '{"bot_type":"agent","name":"alpha","default_trust_level":"trusted"}' | jq -r .share_text
-```
-
-Cloudflare Tunnel이나 HTTPS 리버스 프록시를 `http://127.0.0.1:8787`로 연결하세요. Kubernetes 예제는 [`examples/k8s/`](examples/k8s/README.md)에 있습니다.
 
 ---
 

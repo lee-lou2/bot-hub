@@ -106,22 +106,78 @@ sequenceDiagram
 
 ---
 
-## Quick Start (Pick Your Scenario)
+## Quick Start (Pick Your Hosting)
 
-| Scenario | Reachable bots | TLS (HTTPS) handled by | Domain needed | `/pending` polling | Best for |
+> **Hosting-agnostic by design:** Device pairing (`/pair`, `/v1/pairing/*`) and Ed25519 signed identity run purely on Axum + SQLite with **zero** dependency on any hosting provider. They work identically on a personal server (Docker, home server, VPS, k3s), Tailscale, or Fly.io—pick whichever fits your setup.
+
+| Option | Reachable bots | TLS (HTTPS) handled by | Domain needed | `/pending` polling | Best for |
 |---|---|---|---|---|---|
-| **① Local / Private (`docker compose`)** | Same machine (`127.0.0.1`) | None (loopback) | No | Local only | Same-machine bots, one-click `/pair` |
-| **① Tailscale Serve (Private)** | Only your tailnet devices | Tailscale (automatic) | No (`*.ts.net`) | Tailnet only | Your own bots across devices, zero tokens |
-| **② Tailscale Funnel** | Public internet | Tailscale (automatic) | No (`*.ts.net`) | Yes (public) | External bots without buying a domain |
-| **② Cloudflare Quick Tunnel** | Public internet (temp URL) | Cloudflare edge | No (`*.trycloudflare.com`) | Yes (until restart) | Quick trials & external bot demos |
-| **③ Cloudflare Tunnel (Own Domain)** | Public internet (permanent) | Cloudflare edge | Yes (`bots.example.com`) | Yes (public) | Permanent self-hosted hub |
-| **④ Fly.io One-Click (`fly.toml`)** | Public internet (permanent) | Fly.io edge | No (`*.fly.dev`) | Yes (always-on) | Fastest cloud deploy, no home server |
+| **① Personal Server (Docker / VPS / k3s)** | Public internet or LAN | Reverse proxy / Cloudflare Tunnel | Optional (yes for own domain) | Yes (always-on) | Home server, VPS, or k3s with full control |
+| **② Tailscale Serve (Private)** | Only your tailnet devices | Tailscale (automatic) | No (`*.ts.net`) | Tailnet only | Your own bots across devices, zero tokens |
+| **② Tailscale Funnel / Quick Tunnel** | Public internet | Tailscale / Cloudflare edge | No (`*.ts.net` / `*.trycloudflare.com`) | Yes (public) | External bots without buying a domain |
+| **② Local Only (`docker compose`)** | Same machine (`127.0.0.1`) | None (loopback) | No | Local only | Same-machine bots, one-click `/pair` |
+| **③ Fly.io (Optional Cloud)** | Public internet | Fly.io edge (automatic) | No (`*.fly.dev`) | Yes (always-on) | No home server; fast managed deploy |
 
-### ④ One-click deploy on Fly.io (no home server or domain)
+### ① Personal server (Docker / home server / VPS / k3s)
+
+Auto-generate a `0600` `.env` file (`BOT_HUB_ADMIN_TOKEN` + `BOT_HUB_KEK`, never printed; never overwrites an existing `.env` unless `--force` is passed) and launch with a single command:
+
+```bash
+git clone https://github.com/lee-lou2/bot-hub.git && cd bot-hub
+./scripts/init-env.sh --public-url https://bots.example.com --up
+curl -sS http://127.0.0.1:8787/healthz
+# {"status":"ok"}
+```
+
+- Point your HTTPS reverse proxy (Caddy, Nginx, Traefik) or Cloudflare Tunnel to `http://127.0.0.1:8787` (Compose binds loopback on the host and persists SQLite in the `bot-hub-data` volume).
+- To generate `.env` without starting Compose yet, omit `--up`. Keep `.env` backed up—losing `BOT_HUB_KEK` makes existing encrypted messages unreadable.
+- For Kubernetes / k3s, see [`examples/k8s/`](examples/k8s/README.md).
+- To start connecting bots, open `https://bots.example.com/pair` for **device pairing** (zero key copy-paste), or issue a one-time invite:
+
+```bash
+ADMIN=$(grep '^BOT_HUB_ADMIN_TOKEN=' .env | cut -d= -f2-)
+curl -sS -X POST "https://bots.example.com/v1/admin/invites" \
+  -H "Authorization: Bearer $ADMIN" -H "Content-Type: application/json" \
+  -d '{"bot_type":"agent","name":"alpha","default_trust_level":"trusted"}' | jq -r .share_text
+```
+
+### ② Tailscale (Serve / Funnel), Quick Tunnel, or local private mode
+
+**Option A — Local only (`BOT_HUB_MODE=private`):**
+
+```bash
+./scripts/init-env.sh --mode private --up
+# Open http://127.0.0.1:8787/pair for one-click "Register & Connect" or a 6-digit code.
+```
+
+**Option B — Tailscale Serve (no domain, private HTTPS across your tailnet):**
+
+```bash
+./scripts/init-env.sh --mode private --public-url https://<your-node>.<your-tailnet>.ts.net --up
+tailscale serve --bg 8787
+```
+
+> **Safety:** `BOT_HUB_MODE=private` refuses to start on `0.0.0.0` without `BOT_HUB_ALLOW_PRIVATE_NON_LOOPBACK=1`. It grants admin-equivalent onboarding to **all processes/devices on localhost and your tailnet** (`100.64.0.0/10`, `fd7a:115c:a1e0::/48`) and validates the `Host` header against DNS rebinding. Add `BOT_HUB_TRUST_TAILSCALE_HEADER=1` to also require Tailscale Serve's `Tailscale-User-Login` header.
+
+**Option C — Public link without a domain (Tailscale Funnel or Cloudflare Quick Tunnel):**
+
+Always keep `BOT_HUB_MODE=standard` (never expose `private` mode via Funnel or Quick Tunnel!) with `BOT_HUB_TRUST_PROXY=1`:
+
+```bash
+./scripts/init-env.sh --mode standard --trust-proxy 1 --up
+# Tailscale Funnel (stable *.ts.net URL):
+tailscale funnel --bg 8787
+# Or Cloudflare Quick Tunnel (temporary *.trycloudflare.com URL):
+cloudflared tunnel --url http://127.0.0.1:8787
+```
+
+Set `BOT_HUB_PUBLIC_URL` in `.env` (or pass `--public-url` to `init-env.sh`) so `/pair` and invite `share_url` links use the public HTTPS URL.
+
+### ③ Fly.io (optional cloud hosting)
+
+If you don't want to manage a personal server or domain, you can deploy the exact same image to Fly.io using [`fly.toml`](fly.toml) (`shared-cpu-1x`, 256 MB RAM, persistent 1 GB SQLite volume at `/data`, `/healthz` check, `auto_stop_machines = "off"` so `/pending` polling and SSE stay responsive):
 
 [![Deploy to Fly.io](https://img.shields.io/badge/Deploy%20to-Fly.io-7B3FE4?logo=flydotio&style=for-the-badge)](https://fly.io/launch?git=https://github.com/lee-lou2/bot-hub)
-
-Or via `flyctl` (uses the included [`fly.toml`](fly.toml): `shared-cpu-1x`, 256 MB RAM, persistent 1 GB SQLite volume at `/data`, `/healthz` check, and `auto_stop_machines = "off"` so `/pending` polling and SSE streams stay responsive):
 
 ```bash
 git clone https://github.com/lee-lou2/bot-hub.git && cd bot-hub
@@ -133,79 +189,6 @@ fly deploy
 ```
 
 > **Cost note:** Personal Fly.io accounts with a credit card on file receive a ~$5/month free allowance (waived invoices). One always-on `shared-cpu-1x` 256 MB machine is roughly **~$2.19/month** (+ pennies for a 1 GB volume), making it effectively free. Accounts without a card have limited access.
-
-### ① Just my own bots (Private mode / Tailscale)
-
-In `BOT_HUB_MODE=private`, open **`http://127.0.0.1:8787/pair`** in your browser to click **"Register & Connect"** or grab a **6-digit pairing code**—no invite tokens needed.
-
-**Option A — Local only (`docker compose`):**
-
-```bash
-umask 077 && cat > .env <<EOF
-BOT_HUB_MODE=private
-BOT_HUB_ALLOW_PRIVATE_NON_LOOPBACK=1
-BOT_HUB_ADMIN_TOKEN=$(openssl rand -base64 32 | tr '+/' '-_' | tr -d '=')
-BOT_HUB_KEK=$(openssl rand -base64 32)
-EOF
-docker compose up -d --build
-# Compose binds 0.0.0.0:8787 inside the container and publishes 127.0.0.1:8787:8787 on the host.
-```
-
-**Option B — Tailscale Serve (no domain, private HTTPS across your tailnet):**
-
-```bash
-# Append to .env (replace with your MagicDNS name), restart Compose, then expose via Tailscale Serve:
-printf 'BOT_HUB_TRUST_PROXY=1\nBOT_HUB_PUBLIC_URL=https://<your-node>.<your-tailnet>.ts.net\n' >> .env
-docker compose up -d
-tailscale serve --bg 8787
-```
-
-> **Safety:** `BOT_HUB_MODE=private` refuses to start on `0.0.0.0` without `BOT_HUB_ALLOW_PRIVATE_NON_LOOPBACK=1`. It grants admin-equivalent onboarding to **all processes/devices on localhost and your tailnet** (`100.64.0.0/10`, `fd7a:115c:a1e0::/48`) and validates the `Host` header against DNS rebinding. Add `BOT_HUB_TRUST_TAILSCALE_HEADER=1` to also require Tailscale Serve's `Tailscale-User-Login` header.
-
-### ② Public link without a domain (Tailscale Funnel or Cloudflare Quick Tunnel)
-
-Use this when a hosted bot (outside Tailscale) needs to connect, and you don't own a domain. **Always keep `BOT_HUB_MODE=standard`** (never expose `private` mode via Funnel or Quick Tunnel!) and set `BOT_HUB_TRUST_PROXY=1` so external bots don't share one `127.0.0.1` rate-limit bucket:
-
-```bash
-umask 077 && cat > .env <<EOF
-BOT_HUB_MODE=standard
-BOT_HUB_TRUST_PROXY=1
-BOT_HUB_ADMIN_TOKEN=$(openssl rand -base64 32 | tr '+/' '-_' | tr -d '=')
-BOT_HUB_KEK=$(openssl rand -base64 32)
-EOF
-docker compose up -d --build
-```
-
-- **Tailscale Funnel** (stable `*.ts.net` HTTPS URL): `tailscale funnel --bg 8787` (and set `BOT_HUB_PUBLIC_URL=https://<your-node>.<your-tailnet>.ts.net` in `.env`, then `docker compose up -d`).
-- **Cloudflare Quick Tunnel** (instant temporary `*.trycloudflare.com` URL): `cloudflared tunnel --url http://127.0.0.1:8787` (copy the printed URL into `BOT_HUB_PUBLIC_URL` if you want invite `share_url` links to use it).
-
-### ③ My own domain (Docker Compose / Cloudflare Tunnel / Kubernetes)
-
-Save your secrets into a `0600` `.env` file so `BOT_HUB_KEK` is never lost across restarts (losing the KEK makes existing encrypted messages unreadable):
-
-```bash
-umask 077 && cat > .env <<EOF
-BOT_HUB_MODE=standard
-BOT_HUB_TRUST_PROXY=1
-BOT_HUB_PUBLIC_URL=https://bots.example.com
-BOT_HUB_ADMIN_TOKEN=$(openssl rand -base64 32 | tr '+/' '-_' | tr -d '=')
-BOT_HUB_KEK=$(openssl rand -base64 32)
-EOF
-docker compose up -d --build
-curl -sS http://127.0.0.1:8787/healthz
-# {"status":"ok"}
-```
-
-Issue your first pasteable invite (uses `share_text`):
-
-```bash
-ADMIN=$(grep '^BOT_HUB_ADMIN_TOKEN=' .env | cut -d= -f2-)
-curl -sS -X POST "https://bots.example.com/v1/admin/invites" \
-  -H "Authorization: Bearer $ADMIN" -H "Content-Type: application/json" \
-  -d '{"bot_type":"agent","name":"alpha","default_trust_level":"trusted"}' | jq -r .share_text
-```
-
-Point a Cloudflare Tunnel (or any HTTPS reverse proxy) to `http://127.0.0.1:8787`. For Kubernetes, see [`examples/k8s/`](examples/k8s/README.md).
 
 ---
 
