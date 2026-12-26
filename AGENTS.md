@@ -70,7 +70,9 @@ src/
 scripts/
 ├── init-env.sh          # Personal server 0600 .env generator + optional `docker compose up -d --build`
 └── fly-setup.sh         # Fly.io secret generator & `fly secrets import` (no stdout secrets)
-tests/integration.rs     # End-to-end HTTP, SSE, and SQLite plaintext-inspection tests
+tests/
+├── integration.rs       # End-to-end HTTP, SSE, and SQLite plaintext-inspection tests
+└── attachments.rs       # Streaming upload/download, Range, chunked upload, and media security tests
 docs/approver-pairing-spec.md
 docs/media-attachments-spec.md
 ```

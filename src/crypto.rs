@@ -514,6 +514,16 @@ pub fn constant_time_eq_sha256(a: &str, b: &str) -> bool {
     da.ct_eq(&db).into()
 }
 
+pub(crate) fn constant_time_eq_sha256_hex(actual_hex: &str, expected_hex: &str) -> bool {
+    let a = actual_hex.trim().to_ascii_lowercase();
+    let b = expected_hex.trim().to_ascii_lowercase();
+    a.len() == 64
+        && b.len() == 64
+        && a.bytes().all(|c| c.is_ascii_hexdigit())
+        && b.bytes().all(|c| c.is_ascii_hexdigit())
+        && bool::from(a.as_bytes().ct_eq(b.as_bytes()))
+}
+
 pub fn key_prefix(api_key: &str) -> String {
     api_key.chars().take(10).collect()
 }
@@ -721,5 +731,23 @@ mod tests {
             "hello"
         );
         assert!(km.decrypt_message("conv_1", "bot_2", &dek, &enc).is_err());
+    }
+
+    #[test]
+    fn constant_time_eq_sha256_hex_normalizes_and_rejects_invalid() {
+        let digest = sha256_hex("bot-hub attachment payload");
+        let upper_padded = format!("  {}  ", digest.to_ascii_uppercase());
+        assert!(constant_time_eq_sha256_hex(&digest, &digest));
+        assert!(constant_time_eq_sha256_hex(&digest, &upper_padded));
+        assert!(constant_time_eq_sha256_hex(&upper_padded, &digest));
+
+        let mut flipped = digest.clone();
+        let last = if flipped.ends_with('0') { '1' } else { '0' };
+        flipped.pop();
+        flipped.push(last);
+        assert!(!constant_time_eq_sha256_hex(&digest, &flipped));
+        assert!(!constant_time_eq_sha256_hex(&digest, "short"));
+        let non_hex = "z".repeat(64);
+        assert!(!constant_time_eq_sha256_hex(&non_hex, &non_hex));
     }
 }

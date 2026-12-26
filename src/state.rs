@@ -8,7 +8,7 @@ use rand::Rng;
 
 use crate::{
     config::Config,
-    crypto::{KeyMaster, WrappedDek},
+    crypto::KeyMaster,
     error::{AppError, AppResult},
     events::EventBus,
     media::MediaStore,
@@ -320,11 +320,7 @@ impl AppState {
                 att.encryption_scheme
             )));
         }
-        let wrapped = WrappedDek {
-            kek_id: conv.kek_id.clone(),
-            wrapped_dek: conv.wrapped_dek.clone(),
-            dek_nonce: conv.dek_nonce.clone(),
-        };
+        let wrapped = conv.wrapped_dek();
         let enc_meta = crate::crypto::EncryptedMeta {
             nonce: att.meta_nonce.clone(),
             ciphertext: att.meta_ciphertext.clone(),
@@ -357,14 +353,6 @@ impl AppState {
         })
     }
 
-    pub fn decrypt_stored_message(
-        &self,
-        conv: &ConversationRecord,
-        msg: &StoredMessage,
-    ) -> AppResult<MessageView> {
-        self.decrypt_stored_message_with_attachments(conv, msg, &[])
-    }
-
     pub fn decrypt_stored_message_with_attachments(
         &self,
         conv: &ConversationRecord,
@@ -377,11 +365,7 @@ impl AppState {
                 msg.encryption_scheme
             )));
         }
-        let wrapped = WrappedDek {
-            kek_id: conv.kek_id.clone(),
-            wrapped_dek: conv.wrapped_dek.clone(),
-            dek_nonce: conv.dek_nonce.clone(),
-        };
+        let wrapped = conv.wrapped_dek();
         let enc = crate::crypto::EncryptedMessage {
             nonce: msg.nonce.clone(),
             ciphertext: msg.ciphertext.clone(),

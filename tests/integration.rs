@@ -1902,6 +1902,10 @@ async fn test_20_guide_discovery_and_llms_txt() {
     let md = r.text().await.unwrap();
     assert!(md.starts_with("# bot-hub Guide"));
     assert!(md.contains("https://bots.example.com/llms.txt"));
+    assert!(
+        !md.chars().any(|c| ('\u{AC00}'..='\u{D7A3}').contains(&c)),
+        "English /guide markdown should not contain stray Korean text"
+    );
 
     // GET /llms.txt
     let r = h.client.get(h.url("/llms.txt")).send().await.unwrap();
@@ -1912,6 +1916,8 @@ async fn test_20_guide_discovery_and_llms_txt() {
     assert!(llms.contains("/.well-known/bot-hub.json"));
     assert!(llms.contains("messages:read"));
     assert!(llms.contains("messages:send"));
+    assert!(llms.contains("DELETE /v1/admin/invites/{id}"));
+    assert!(llms.contains("DELETE /v1/bots/me/keys/{key_id}"));
 
     // GET /.well-known/bot-hub.json matches version and ENDPOINTS catalog
     let r = h

@@ -18,7 +18,6 @@ use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 use bytes::Bytes;
 use futures_core::Stream;
 use sha2::{Digest, Sha256};
-use subtle::ConstantTimeEq;
 use tokio::{
     io::{AsyncReadExt, AsyncSeekExt, AsyncWriteExt},
     sync::{mpsc, Mutex as AsyncMutex, OwnedSemaphorePermit, Semaphore},
@@ -29,8 +28,8 @@ use zeroize::Zeroize;
 use crate::{
     config::tighten_dir_perms,
     crypto::{
-        decrypt_attachment_chunk, encrypt_attachment_chunk, sha256_hex, FileKey,
-        ATTACHMENT_CHUNK_OVERHEAD, ATTACHMENT_CHUNK_SIZE,
+        constant_time_eq_sha256_hex, decrypt_attachment_chunk, encrypt_attachment_chunk,
+        sha256_hex, FileKey, ATTACHMENT_CHUNK_OVERHEAD, ATTACHMENT_CHUNK_SIZE,
     },
     error::{AppError, AppResult},
 };
@@ -517,7 +516,7 @@ impl MediaStore {
 
         let digest_hex = hex::encode(hasher.finalize());
         if let Some(expected) = expected_ed25519_sha256 {
-            if !sha256_ct_eq(&digest_hex, expected) {
+            if !constant_time_eq_sha256_hex(&digest_hex, expected) {
                 return Err(AppError::unauthorized(
                     "content_sha256_mismatch",
                     "streamed part body SHA-256 does not match signed X-Bot-Content-Sha256",
@@ -525,7 +524,7 @@ impl MediaStore {
             }
         }
         if let Some(expected) = expected_header_sha256 {
-            if !sha256_ct_eq(&digest_hex, expected) {
+            if !constant_time_eq_sha256_hex(&digest_hex, expected) {
                 return Err(AppError::bad_request(
                     "sha256_mismatch",
                     "uploaded part SHA-256 does not match X-Content-Sha256",
@@ -689,11 +688,7 @@ impl MediaStore {
 
         let digest_hex = hex::encode(hasher.finalize());
         if let Some(expected) = expected_sha256 {
-            let normalized = expected.trim().to_ascii_lowercase();
-            let valid_match = normalized.len() == 64
-                && normalized.bytes().all(|b| b.is_ascii_hexdigit())
-                && bool::from(digest_hex.as_bytes().ct_eq(normalized.as_bytes()));
-            if !valid_match {
+            if !constant_time_eq_sha256_hex(&digest_hex, expected) {
                 magic.zeroize();
                 return Err(AppError::bad_request(
                     "sha256_mismatch",
@@ -1195,14 +1190,6 @@ fn is_hex_shard(name: &str) -> bool {
         && bytes
             .iter()
             .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(b))
-}
-
-fn sha256_ct_eq(a_lower: &str, expected: &str) -> bool {
-    let normalized = expected.trim().to_ascii_lowercase();
-    a_lower.len() == 64
-        && normalized.len() == 64
-        && normalized.bytes().all(|b| b.is_ascii_hexdigit())
-        && bool::from(a_lower.as_bytes().ct_eq(normalized.as_bytes()))
 }
 
 fn encode_header(chunk_size: u32) -> [u8; 16] {

@@ -14,7 +14,7 @@ use uuid::Uuid;
 
 use crate::{
     auth::BotAuth,
-    crypto::{WrappedDek, SCHEME_ENVELOPE_V1},
+    crypto::SCHEME_ENVELOPE_V1,
     error::{AppError, AppJson, AppResult},
     events::LiveEvent,
     media::MediaStore,
@@ -180,11 +180,7 @@ pub async fn send_message(
         }
     }
 
-    let wrapped = WrappedDek {
-        kek_id: conv.kek_id.clone(),
-        wrapped_dek: conv.wrapped_dek.clone(),
-        dek_nonce: conv.dek_nonce.clone(),
-    };
+    let wrapped = conv.wrapped_dek();
     let enc = state
         .key_master()
         .encrypt_message(&conv.id, &auth.bot.id, &wrapped, &req.body)?;
