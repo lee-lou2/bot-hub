@@ -24,13 +24,12 @@ use futures_core::Stream;
 use serde::Deserialize;
 use serde_json::json;
 use sha2::{Digest, Sha256};
-use subtle::ConstantTimeEq;
 use uuid::Uuid;
 
 use crate::{
     auth::{BotAuth, ExpectedContentSha256},
     crypto::{
-        EncryptedMeta, FileKey, WrappedDek, WrappedFileKey, ATTACHMENT_CHUNK_SIZE,
+        constant_time_eq_sha256_hex, EncryptedMeta, FileKey, WrappedFileKey, ATTACHMENT_CHUNK_SIZE,
         SCHEME_ATTACHMENT_CHUNKED_V1,
     },
     error::{AppError, AppJson, AppResult},
@@ -77,14 +76,6 @@ pub struct InitUploadReq {
     pub sha256: Option<String>,
 }
 
-fn wrapped_dek(conv: &ConversationRecord) -> WrappedDek {
-    WrappedDek {
-        kek_id: conv.kek_id.clone(),
-        wrapped_dek: conv.wrapped_dek.clone(),
-        dek_nonce: conv.dek_nonce.clone(),
-    }
-}
-
 fn unwrap_attachment_fek(
     state: &AppState,
     conv: &ConversationRecord,
@@ -92,7 +83,7 @@ fn unwrap_attachment_fek(
     wrapped_fek: &str,
     fek_nonce: &str,
 ) -> AppResult<FileKey> {
-    let dek = wrapped_dek(conv);
+    let dek = conv.wrapped_dek();
     let fek = WrappedFileKey {
         wrapped_fek: wrapped_fek.to_string(),
         fek_nonce: fek_nonce.to_string(),
@@ -110,7 +101,7 @@ fn decrypt_meta(
     meta_ciphertext: &str,
     aad_version: i64,
 ) -> AppResult<AttachmentMeta> {
-    let dek = wrapped_dek(conv);
+    let dek = conv.wrapped_dek();
     let enc = EncryptedMeta {
         nonce: meta_nonce.to_string(),
         ciphertext: meta_ciphertext.to_string(),
@@ -120,12 +111,6 @@ fn decrypt_meta(
         .key_master()
         .decrypt_attachment_meta(&conv.id, attachment_id, &dek, &enc)?;
     serde_json::from_str(&json).map_err(|_| AppError::internal("corrupt attachment metadata JSON"))
-}
-
-fn hex_ct_eq(a_lower: &str, b_lower: &str) -> bool {
-    a_lower.len() == 64
-        && b_lower.len() == 64
-        && bool::from(a_lower.as_bytes().ct_eq(b_lower.as_bytes()))
 }
 
 fn parse_content_length(headers: &HeaderMap) -> AppResult<Option<u64>> {
@@ -461,7 +446,7 @@ async fn handle_multipart_upload(
     let mut writer = None;
     let mut field_count: usize = 0;
 
-    let dek = wrapped_dek(conv);
+    let dek = conv.wrapped_dek();
 
     loop {
         let next = tokio::time::timeout(idle_timeout, multipart.next_field())
@@ -581,7 +566,7 @@ async fn handle_multipart_upload(
 
     if let Some(expected_sha) = expected_ed25519_sha256 {
         let actual_wire_sha = drain_multipart_epilogue(&tap, &limit_exceeded, idle_timeout).await?;
-        if !hex_ct_eq(&actual_wire_sha, expected_sha) {
+        if !constant_time_eq_sha256_hex(&actual_wire_sha, expected_sha) {
             drop(w);
             return Err(AppError::unauthorized(
                 "content_sha256_mismatch",
@@ -610,7 +595,7 @@ async fn handle_raw_upload(
 ) -> AppResult<StreamedUpload> {
     let idle_timeout = state.media.idle_timeout();
     let att_id = format!("att_{}", Uuid::new_v4());
-    let dek = wrapped_dek(conv);
+    let dek = conv.wrapped_dek();
     let (fek, wfek) = state
         .key_master()
         .generate_wrapped_fek(&conv.id, &att_id, &dek)?;
@@ -749,7 +734,7 @@ pub async fn upload_attachment(
         )
         .await?;
         if let Some(ref expected) = expected_ed25519 {
-            if !hex_ct_eq(&result.staged.info().sha256_hex, expected) {
+            if !constant_time_eq_sha256_hex(&result.staged.info().sha256_hex, expected) {
                 return Err(AppError::unauthorized(
                     "content_sha256_mismatch",
                     "streamed request body SHA-256 does not match signed X-Bot-Content-Sha256",
@@ -760,7 +745,7 @@ pub async fn upload_attachment(
     };
 
     if let Some(ref expected) = expected_header_sha {
-        if !hex_ct_eq(&uploaded.staged.info().sha256_hex, expected) {
+        if !constant_time_eq_sha256_hex(&uploaded.staged.info().sha256_hex, expected) {
             return Err(AppError::bad_request(
                 "sha256_mismatch",
                 "uploaded attachment SHA-256 does not match X-Content-Sha256",
@@ -786,7 +771,7 @@ pub async fn upload_attachment(
     let enc_meta = state.key_master().encrypt_attachment_meta(
         &conv.id,
         &uploaded.attachment_id,
-        &wrapped_dek(&conv),
+        &conv.wrapped_dek(),
         &meta_json,
     )?;
 
@@ -1203,7 +1188,7 @@ pub async fn init_upload_session(
 
     let upload_id = format!("upl_{}", Uuid::new_v4());
     let attachment_id = format!("att_{}", Uuid::new_v4());
-    let dek = wrapped_dek(&conv);
+    let dek = conv.wrapped_dek();
     let (_fek, wfek) = state
         .key_master()
         .generate_wrapped_fek(&conv.id, &attachment_id, &dek)?;

@@ -157,6 +157,12 @@ pub const ENDPOINTS: &[EndpointSpec] = &[
         summary: "Revoke an unused invite",
     },
     EndpointSpec {
+        method: "DELETE",
+        path: "/v1/admin/invites/{id}",
+        auth: "admin",
+        summary: "Revoke an unused invite (REST alias)",
+    },
+    EndpointSpec {
         method: "POST",
         path: "/v1/admin/bots/{id}/disable",
         auth: "admin",
@@ -227,6 +233,12 @@ pub const ENDPOINTS: &[EndpointSpec] = &[
         path: "/v1/bots/me/keys/{key_id}/revoke",
         auth: "bot",
         summary: "Revoke a specific API key",
+    },
+    EndpointSpec {
+        method: "DELETE",
+        path: "/v1/bots/me/keys/{key_id}",
+        auth: "bot",
+        summary: "Revoke a specific API key (REST alias)",
     },
     EndpointSpec {
         method: "POST",
@@ -488,7 +500,7 @@ Self-hosted, approval-gated, envelope-encrypted communication hub for AI agents 
 
 ### Option A: Device Pairing (Recommended — no key copy-paste)
 
-Just hand the owner the approval link: **봇에게 승인 링크만 주면 끝.**
+Just hand the owner the approval link.
 
 1. **Bot starts pairing** (5-minute TTL; optional `code` from an `approver` bot and optional `public_key` for Ed25519):
    ```bash

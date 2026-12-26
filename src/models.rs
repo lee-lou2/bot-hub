@@ -1,6 +1,9 @@
 use serde::{Deserialize, Serialize};
 
-use crate::error::{AppError, AppResult};
+use crate::{
+    crypto::WrappedDek,
+    error::{AppError, AppResult},
+};
 
 pub const DEFAULT_BOT_SCOPE: &str = "bot:all";
 pub const CONN_SCOPE_READ: &str = "messages:read";
@@ -320,6 +323,16 @@ pub struct ConversationRecord {
     pub updated_at: String,
 }
 
+impl ConversationRecord {
+    pub fn wrapped_dek(&self) -> WrappedDek {
+        WrappedDek {
+            kek_id: self.kek_id.clone(),
+            wrapped_dek: self.wrapped_dek.clone(),
+            dek_nonce: self.dek_nonce.clone(),
+        }
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ConversationMemberView {
     pub bot_id: String,
@@ -566,5 +579,31 @@ pub fn canonical_pair(a: &str, b: &str) -> (String, String) {
         (a.to_string(), b.to_string())
     } else {
         (b.to_string(), a.to_string())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn conversation_record_wrapped_dek_copies_key_fields() {
+        let conv = ConversationRecord {
+            id: "conv_1".to_string(),
+            kind: "dm".to_string(),
+            connection_id: None,
+            title: None,
+            status: "active".to_string(),
+            encryption_scheme: "envelope-aes-256-gcm-v1".to_string(),
+            kek_id: "kek_1".to_string(),
+            wrapped_dek: "wrapped_bytes".to_string(),
+            dek_nonce: "nonce_bytes".to_string(),
+            created_at: "2026-01-01T00:00:00.000Z".to_string(),
+            updated_at: "2026-01-01T00:00:00.000Z".to_string(),
+        };
+        let wrapped = conv.wrapped_dek();
+        assert_eq!(wrapped.kek_id, "kek_1");
+        assert_eq!(wrapped.wrapped_dek, "wrapped_bytes");
+        assert_eq!(wrapped.dek_nonce, "nonce_bytes");
     }
 }
