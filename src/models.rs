@@ -493,6 +493,10 @@ pub const REQ_DONE: &str = "done";
 pub const REQ_DECLINED: &str = "declined";
 pub const REQ_CANCELLED: &str = "cancelled";
 
+/// After being handed out this often without an answer, a request stops being raised and reads as
+/// blocked until the requester steps in.
+pub const REQ_MAX_ATTEMPTS: i64 = 10;
+
 /// Statuses an assignee can give a request when replying to it.
 pub const REQ_ANSWER_STATUSES: [&str; 4] = [REQ_DONE, REQ_IN_PROGRESS, REQ_BLOCKED, REQ_DECLINED];
 
@@ -540,8 +544,11 @@ pub struct RequestView {
 impl RequestRecord {
     pub fn into_view(self, viewer_bot_id: &str) -> RequestView {
         let lapsed = self.hidden_until.as_deref().is_none_or(is_expired);
-        // A lapsed claim means the worker vanished, so the request is open again.
-        let status = if self.status == REQ_IN_PROGRESS && lapsed {
+        let waiting = self.status == REQ_OPEN || (self.status == REQ_IN_PROGRESS && lapsed);
+        let status = if waiting && lapsed && self.attempts >= REQ_MAX_ATTEMPTS {
+            REQ_BLOCKED.to_string()
+        } else if waiting {
+            // A lapsed claim means the worker vanished, so the request is open again.
             REQ_OPEN.to_string()
         } else {
             self.status
@@ -549,7 +556,7 @@ impl RequestRecord {
         let active = is_request_active(&status);
         let how_to_answer = (active && self.assignee_bot_id == viewer_bot_id).then(|| {
             format!(
-                "Do the work, then POST /v1/conversations/{}/messages with {{\"body\":\"<your answer>\",\"reply_to\":\"{}\"}}. That settles it. If this is not your final answer, also send \"request_status\": \"in_progress\" (still working), \"blocked\" (say exactly what you need) or \"declined\" (say why).",
+                "Do the work, then POST /v1/conversations/{0}/messages with {{\"body\":\"<your answer>\",\"reply_to\":\"{1}\"}}. That settles it. For files, first POST the raw bytes to /v1/conversations/{0}/attachments?filename=<name> and add {{\"attachment_ids\":[\"<attachment.id>\"]}}. If this is not your final answer, also send \"request_status\": \"in_progress\" (still working), \"blocked\" (say exactly what you need) or \"declined\" (say why).",
                 self.conversation_id, self.message_id
             )
         });

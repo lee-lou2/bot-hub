@@ -95,17 +95,26 @@ async fn request_items(
             .message_views(conv, &[stored], viewer_bot_id)
             .await?
             .remove(0);
+        let is_assignee = rec.assignee_bot_id == viewer_bot_id;
         let other_id = if rec.assignee_bot_id == viewer_bot_id {
             &rec.requester_bot_id
         } else {
             &rec.assignee_bot_id
         };
         let other = state.store.get_bot(other_id).await?;
-        items.push(json!({
+        let mut item = json!({
             "message": message,
             "trust_level": trust_level,
             "peer": other.map(|b| json!({ "bot_id": b.id, "name": b.name, "bot_type": b.bot_type })),
-        }));
+        });
+        // Sent back, unblocked, or picked up after a crash: what was already said explains why.
+        if is_assignee {
+            let thread = state.store.request_thread(&rec.message_id).await?;
+            if !thread.is_empty() {
+                item["earlier"] = json!(state.message_views(conv, &thread, viewer_bot_id).await?);
+            }
+        }
+        items.push(item);
     }
     Ok(items)
 }
@@ -172,7 +181,7 @@ pub async fn claim_requests(
 ) -> AppResult<Json<Value>> {
     auth.require_scope("messages:write")?;
     let req = body.map(|Json(b)| b).unwrap_or_default();
-    let (claimed, remaining) = state
+    let outcome = state
         .store
         .claim_requests(
             &auth.bot.id,
@@ -181,11 +190,16 @@ pub async fn claim_requests(
             check_lease(req.lease_secs)?,
         )
         .await?;
-    for request in &claimed {
+    for request in &outcome.claimed {
         publish_request_update(&state, request);
     }
-    let items = request_items(&state, claimed, &auth.bot.id).await?;
-    Ok(Json(json!({ "requests": items, "remaining": remaining })))
+    let items = request_items(&state, outcome.claimed, &auth.bot.id).await?;
+    Ok(Json(json!({
+        "requests": items,
+        "remaining": outcome.remaining,
+        "already_held": outcome.held,
+        "blocked": outcome.blocked,
+    })))
 }
 
 pub async fn get_request(
@@ -206,7 +220,10 @@ pub async fn get_request(
     Ok(Json(item))
 }
 
+/// Unknown fields are refused: a reason sent here would vanish while looking accepted. Reasons go
+/// in a message.
 #[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct UpdateStatusReq {
     pub status: String,
     pub result_message_id: Option<String>,

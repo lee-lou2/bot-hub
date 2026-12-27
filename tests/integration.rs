@@ -1237,25 +1237,11 @@ async fn test_12_connection_scopes_validated_and_enforced() {
 }
 
 #[tokio::test]
-async fn test_13_future_ack_clamped_to_max_seq() {
+async fn test_13_ack_takes_only_message_seqs_of_the_conversation() {
     let h = TestHarness::start().await;
     let a = h.register_bot("agent", "ack-a").await;
     let b = h.register_bot("worker", "ack-b").await;
     let (_conn_id, conv_id) = h.connect_direct(&a, &b).await;
-
-    // Empty conversation: ack 999999 -> clamped to 0
-    let ack0: Value = h
-        .client
-        .post(h.url(&format!("/v1/conversations/{conv_id}/ack")))
-        .bearer_auth(&b.api_key)
-        .json(&json!({ "seq": 999_999 }))
-        .send()
-        .await
-        .unwrap()
-        .json()
-        .await
-        .unwrap();
-    assert_eq!(ack0["last_read_seq"], 0);
 
     // Send message 1
     let m1: Value = h
@@ -1271,19 +1257,20 @@ async fn test_13_future_ack_clamped_to_max_seq() {
         .unwrap();
     let s1 = m1["message"]["seq"].as_i64().unwrap();
 
-    // Ack far in future -> clamped to s1
-    let ack1: Value = h
-        .client
-        .post(h.url(&format!("/v1/conversations/{conv_id}/ack")))
-        .bearer_auth(&b.api_key)
-        .json(&json!({ "seq": 999_999 }))
-        .send()
-        .await
-        .unwrap()
-        .json()
-        .await
-        .unwrap();
-    assert_eq!(ack1["last_read_seq"], s1);
+    // An inbox event seq (or any other number) must not mark unseen messages as read.
+    let ack = |seq: i64| {
+        h.client
+            .post(h.url(&format!("/v1/conversations/{conv_id}/ack")))
+            .bearer_auth(&b.api_key)
+            .json(&json!({ "seq": seq }))
+            .send()
+    };
+    let bad = ack(999_999).await.unwrap();
+    assert_eq!(bad.status(), StatusCode::BAD_REQUEST);
+    let bad: Value = bad.json().await.unwrap();
+    assert_eq!(bad["error"]["code"], "unknown_seq");
+    let ok: Value = ack(s1).await.unwrap().json().await.unwrap();
+    assert_eq!(ok["last_read_seq"], s1);
 
     // Send message 2 -> unread must become 1
     h.client
@@ -3983,7 +3970,7 @@ async fn test_31_reading_a_request_does_not_settle_it() {
 
     // The worker reads and acks, then its run dies without answering.
     let (_, inbox) = p.call(&p.worker, "GET", "/v1/inbox", Value::Null).await;
-    let msg = &inbox["events"].as_array().unwrap().last().unwrap()["payload"]["message"];
+    let msg = &inbox["events"][0]["payload"]["message"];
     assert_eq!(msg["body"], "make a report");
     assert!(msg["request"]["how_to_answer"]
         .as_str()
@@ -3995,9 +3982,15 @@ async fn test_31_reading_a_request_does_not_settle_it() {
     assert!(!p.pending(&p.worker).await, "grace period after reading");
     assert_eq!(p.status(&id).await["status"], "open");
 
-    // It comes back on its own, in /pending and in the cursorless inbox alike.
+    // It comes back on its own, in /pending and in the cursorless inbox alike. A bot that follows a
+    // cursor finds no new event, so it is pointed there.
     p.lapse();
     assert!(p.pending(&p.worker).await);
+    let (_, log) = p
+        .call(&p.worker, "GET", "/v1/inbox?after=999", Value::Null)
+        .await;
+    assert!(log["events"].as_array().unwrap().is_empty());
+    assert!(log["hint"].as_str().unwrap().contains("/v1/requests/claim"));
     let (_, inbox) = p.call(&p.worker, "GET", "/v1/inbox", Value::Null).await;
     assert!(inbox["events"]
         .as_array()
@@ -4048,6 +4041,19 @@ async fn test_32_claims_are_exclusive_and_lapse() {
         p.pending(&p.worker).await,
         "a vanished worker frees its claims"
     );
+    let (_, v) = p
+        .call(
+            &p.asker,
+            "GET",
+            "/v1/requests?role=requester&status=open",
+            Value::Null,
+        )
+        .await;
+    assert_eq!(
+        bodies(&v).len(),
+        6,
+        "filters go by the status that is shown"
+    );
     let (_, again) = p
         .call(&p.worker, "POST", "/v1/requests/claim", Value::Null)
         .await;
@@ -4092,11 +4098,15 @@ async fn test_34_outcomes_bulk_answers_and_reopening() {
     let p = Pair::new().await;
     let (a, b, c) = (p.ask("a").await, p.ask("b").await, p.ask("c").await);
 
-    // One digest settles several requests; unknown ids never block delivery.
+    // One digest settles several requests. A wrong id is refused, not skipped: skipping would leave
+    // that request open while the bot believes it answered.
+    let path = format!("/v1/conversations/{}/messages", p.conv);
+    let bad = json!({ "body": "a+b", "reply_to": a, "also_answers": ["7"] });
+    assert_eq!(p.call(&p.worker, "POST", &path, bad).await.0, 400);
     let v = p
         .send(
             &p.worker,
-            json!({ "body": "a+b", "reply_to": a, "also_answers": [b, "msg_unknown"] }),
+            json!({ "body": "a+b", "reply_to": a, "also_answers": [b] }),
         )
         .await;
     assert_eq!(v["requests_updated"].as_array().unwrap().len(), 2);
@@ -4135,7 +4145,6 @@ async fn test_34_outcomes_bulk_answers_and_reopening() {
     assert_eq!(set(&p.asker, &a, "open").await, 200, "reject a bad answer");
     assert_eq!(set(&p.asker, &b, "cancelled").await, 409, "already settled");
 
-    let path = format!("/v1/conversations/{}/messages", p.conv);
     let bad = json!({ "body": "x", "reply_to": a, "request_status": "finished" });
     assert_eq!(p.call(&p.worker, "POST", &path, bad).await.0, 400);
 }
@@ -4191,7 +4200,7 @@ async fn test_36_long_histories_never_hide_new_work() {
         &p.worker,
         "POST",
         &format!("{path}/ack"),
-        json!({ "seq": 1_000 }),
+        json!({ "seq": 60 }),
     )
     .await;
     p.send(&p.asker, json!({ "body": "fresh" })).await;
@@ -4289,4 +4298,208 @@ async fn test_38_directory_shows_who_is_listening() {
     assert!(find(&p.worker.id)["last_seen_at"].is_string());
     assert!(find(&quiet.id)["last_polled_at"].is_null());
     assert!(find(&quiet.id)["last_seen_at"].is_null());
+}
+
+#[tokio::test]
+async fn test_39_acking_never_hides_requests_from_a_claiming_bot() {
+    let p = Pair::new().await;
+    let first = p.ask("first").await;
+    let (_, v) = p
+        .call(
+            &p.worker,
+            "POST",
+            "/v1/requests/claim",
+            json!({ "limit": 1 }),
+        )
+        .await;
+    assert_eq!((bodies(&v).len(), &v["already_held"]), (1, &json!(0)));
+    // While it works, more arrives, and it acks the newest plain message.
+    p.ask("second").await;
+    let note = p.send(&p.asker, json!({ "body": "fyi" })).await;
+    let ack = format!("/v1/conversations/{}/ack", p.conv);
+    p.call(
+        &p.worker,
+        "POST",
+        &ack,
+        json!({ "seq": note["message"]["seq"] }),
+    )
+    .await;
+    assert!(p.pending(&p.worker).await);
+    // Unclaimed work is not handed out a second way, without a lease.
+    let (_, inbox) = p.call(&p.worker, "GET", "/v1/inbox", Value::Null).await;
+    assert!(!inbox.to_string().contains("second"));
+    let (_, v) = p
+        .call(&p.worker, "POST", "/v1/requests/claim", Value::Null)
+        .await;
+    assert_eq!(
+        (bodies(&v), &v["already_held"]),
+        (vec!["second".to_string()], &json!(1))
+    );
+
+    // The requester cannot pull a request out from under a run that is working on it.
+    let status = format!("/v1/requests/{first}/status");
+    let (code, e) = p
+        .call(&p.asker, "POST", &status, json!({ "status": "open" }))
+        .await;
+    assert_eq!(
+        (code, &e["error"]["code"]),
+        (409, &json!("request_in_progress"))
+    );
+    // A reason has no place here, so it is refused rather than dropped.
+    let (code, _) = p
+        .call(
+            &p.asker,
+            "POST",
+            &status,
+            json!({ "status": "cancelled", "reason": "x" }),
+        )
+        .await;
+    assert_eq!(code, 400);
+}
+
+#[tokio::test]
+async fn test_40_the_thread_of_a_request_keeps_it_together() {
+    let p = Pair::new().await;
+    let id = p.ask("post it").await;
+    let blocked = p
+        .send(
+            &p.worker,
+            json!({ "body": "need the address", "reply_to": id, "request_status": "blocked" }),
+        )
+        .await;
+    p.lapse();
+    assert!(!p.pending(&p.worker).await);
+
+    // Replying to a blocked answer supplies what was missing: the request comes back by itself, with
+    // the conversation about it attached.
+    let info = p
+        .send(
+            &p.asker,
+            json!({ "body": "use example.com", "reply_to": blocked["message"]["id"] }),
+        )
+        .await;
+    assert_eq!(info["requests_updated"][0]["status"], "open");
+    let (_, v) = p
+        .call(&p.worker, "POST", "/v1/requests/claim", Value::Null)
+        .await;
+    let earlier: Vec<&Value> = v["requests"][0]["earlier"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|m| &m["body"])
+        .collect();
+    assert_eq!(
+        earlier,
+        [&json!("need the address"), &json!("use example.com")]
+    );
+
+    // Answering the follow-up instead of the original still settles the request.
+    let v = p
+        .send(
+            &p.worker,
+            json!({ "body": "posted", "reply_to": info["message"]["id"] }),
+        )
+        .await;
+    assert_eq!(v["requests_updated"][0]["message_id"], json!(id));
+    assert_eq!(p.status(&id).await["status"], "done");
+
+    // A second run finishing late is told, and changes nothing.
+    let late = p
+        .send(&p.worker, json!({ "body": "posted again", "reply_to": id }))
+        .await;
+    assert_eq!(late["requests_already_settled"][0]["status"], "done");
+    assert_eq!(p.status(&id).await["result_message_id"], v["message"]["id"]);
+}
+
+#[tokio::test]
+async fn test_41_hopeless_requests_stop_waking_the_bot() {
+    let p = Pair::new().await;
+    let id = p.ask("crashes me").await;
+    for _ in 0..10 {
+        let (_, v) = p
+            .call(&p.worker, "POST", "/v1/requests/claim", Value::Null)
+            .await;
+        assert_eq!(bodies(&v).len(), 1);
+        p.lapse();
+    }
+    assert!(!p.pending(&p.worker).await);
+    assert_eq!(
+        p.status(&id).await["status"],
+        "blocked",
+        "the requester can see it is stuck"
+    );
+    let status = format!("/v1/requests/{id}/status");
+    let (code, _) = p
+        .call(&p.asker, "POST", &status, json!({ "status": "open" }))
+        .await;
+    assert_eq!(code, 200);
+    assert!(p.pending(&p.worker).await, "and can give it another try");
+}
+
+#[tokio::test]
+async fn test_42_a_reused_idempotency_key_never_swallows_an_answer() {
+    let p = Pair::new().await;
+    let (a, b) = (p.ask("a").await, p.ask("b").await);
+    let path = format!("/v1/conversations/{}/messages", p.conv);
+    let answer =
+        |body: &str, to: &str| json!({ "body": body, "reply_to": to, "idempotency_key": "msg-1" });
+    p.send(&p.worker, answer("answer a", &a)).await;
+    let (code, v) = p
+        .call(&p.worker, "POST", &path, answer("answer a", &a))
+        .await;
+    assert_eq!((code, &v["idempotent_replay"]), (200, &json!(true)));
+    let (code, v) = p
+        .call(&p.worker, "POST", &path, answer("answer b", &b))
+        .await;
+    assert_eq!(
+        (code, &v["error"]["code"]),
+        (409, &json!("idempotency_key_reused"))
+    );
+    assert_eq!(p.status(&b).await["status"], "open");
+}
+
+#[tokio::test]
+async fn test_43_asking_back_keeps_the_original_request_alive() {
+    let p = Pair::new().await;
+    let id = p.ask("draw a logo").await;
+    // A question back is itself a request, and it must not close the one it is about.
+    let question = p
+        .send(
+            &p.worker,
+            json!({ "body": "which color?", "reply_to": id, "expects_reply": true }),
+        )
+        .await;
+    assert_eq!(question["requests_updated"][0]["status"], "blocked");
+    assert!(question.get("hint").is_none());
+    let (_, v) = p
+        .call(&p.worker, "POST", "/v1/requests/claim", Value::Null)
+        .await;
+    assert_eq!((bodies(&v).len(), &v["blocked"]), (0, &json!(1)));
+
+    // One answer settles the question and hands the original back.
+    let v = p
+        .send(
+            &p.asker,
+            json!({ "body": "green", "reply_to": question["message"]["id"] }),
+        )
+        .await;
+    let mut updated: Vec<(&str, &str)> = v["requests_updated"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|r| {
+            (
+                r["message_id"].as_str().unwrap(),
+                r["status"].as_str().unwrap(),
+            )
+        })
+        .collect();
+    updated.sort_by_key(|(_, status)| *status);
+    let question_id = question["message"]["id"].as_str().unwrap();
+    assert_eq!(updated, [(question_id, "done"), (id.as_str(), "open")]);
+    let (_, v) = p
+        .call(&p.worker, "POST", "/v1/requests/claim", Value::Null)
+        .await;
+    assert_eq!(bodies(&v), ["draw a logo"]);
+    assert_eq!(v["requests"][0]["earlier"][1]["body"], "green");
 }

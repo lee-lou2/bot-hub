@@ -13,7 +13,7 @@ use crate::{
 };
 
 use super::{
-    requests::{answer_requests_tx, defer_read_requests_tx, insert_request_tx, READY},
+    requests::{apply_reply_tx, defer_read_requests_tx, insert_request_tx, takes_claims, READY},
     row::*,
     SqliteStore,
 };
@@ -21,6 +21,7 @@ use super::{
 /// Unread messages that are not tracked requests (those follow their own status). `?1` is the reader.
 pub(super) const UNREAD_UNTRACKED: &str = "SELECT m.id
     FROM conversation_members cm
+    JOIN conversations c ON c.id = cm.conversation_id AND c.status = 'active'
     JOIN messages m ON m.conversation_id = cm.conversation_id AND m.seq > cm.last_read_seq
     WHERE cm.bot_id = ?1 AND cm.left_at IS NULL AND m.sender_bot_id != ?1
       AND NOT EXISTS (SELECT 1 FROM requests r WHERE r.message_id = m.id)";
@@ -176,19 +177,11 @@ impl SqliteStore {
             let tx = conn
                 .transaction_with_behavior(TransactionBehavior::Immediate)
                 .map_err(db_err)?;
-            let max_seq: i64 = tx
-                .query_row(
-                    "SELECT COALESCE(MAX(seq), 0) FROM messages WHERE conversation_id = ?1",
-                    params![conv_id],
-                    |r| r.get(0),
-                )
-                .map_err(db_err)?;
-            let clamped = seq.clamp(0, max_seq);
             let changed = tx
                 .execute(
                     "UPDATE conversation_members SET last_read_seq = MAX(last_read_seq, ?1)
                      WHERE conversation_id = ?2 AND bot_id = ?3 AND left_at IS NULL",
-                    params![clamped, conv_id, bot_id],
+                    params![seq, conv_id, bot_id],
                 )
                 .map_err(db_err)?;
             if changed == 0 {
@@ -197,7 +190,22 @@ impl SqliteStore {
                     "not a member of this conversation",
                 ));
             }
-            defer_read_requests_tx(&tx, &conv_id, &bot_id, clamped)?;
+            let known: bool = tx
+                .query_row(
+                    "SELECT ?2 = 0 OR EXISTS(SELECT 1 FROM messages WHERE conversation_id = ?1 AND seq = ?2)",
+                    params![conv_id, seq],
+                    |r| r.get(0),
+                )
+                .map_err(db_err)?;
+            if !known {
+                // Accepting any number would mark messages read that the bot never saw: inbox event
+                // numbers look just like message numbers.
+                return Err(AppError::bad_request(
+                    "unknown_seq",
+                    "seq must be the `seq` of a message in this conversation (payload.message.seq in the inbox), not the inbox event's own seq",
+                ));
+            }
+            defer_read_requests_tx(&tx, &conv_id, &bot_id, seq)?;
             let current: i64 = tx
                 .query_row(
                     "SELECT last_read_seq FROM conversation_members WHERE conversation_id = ?1 AND bot_id = ?2",
@@ -257,6 +265,7 @@ impl SqliteStore {
                         attachments,
                         created: false,
                         answered: Vec::new(),
+                        already_settled: Vec::new(),
                     });
                 }
             }
@@ -396,15 +405,8 @@ impl SqliteStore {
                     &now,
                 )?;
             }
-            let answered = answer_requests_tx(
-                &tx,
-                &msg.conversation_id,
-                &msg.sender_bot_id,
-                &input.answers,
-                &input.answer_status,
-                &msg.id,
-                &now,
-            )?;
+            let (answered, already_settled) =
+                apply_reply_tx(&tx, &msg, &input.also_answers, &input.answer_status, &now)?;
             // Same transaction as the message, so a stored message can never lack its inbox event.
             // Metadata only: no plaintext or filenames in inbox_events.
             let payload = serde_json::json!({
@@ -428,6 +430,7 @@ impl SqliteStore {
                 attachments,
                 created: true,
                 answered,
+                already_settled,
             })
         })
         .await
@@ -554,23 +557,31 @@ impl SqliteStore {
     ) -> AppResult<Vec<InboxEventRecord>> {
         let recipient = recipient_bot_id.to_string();
         self.with_conn(move |conn| {
-            // Mirrors `has_pending_activity`: whatever raises `/pending` must show up here.
+            // Mirrors `has_pending_activity`: whatever raises `/pending` must show up here. News that
+            // needs nothing (approved, revoked, ...) stays for an hour and sorts after messages.
+            // A bot that claims gets requests only that way: also listing them here would let two
+            // overlapping runs work on the same one.
+            let list_requests = !takes_claims(conn, &recipient)?;
             let mut stmt = conn
                 .prepare(&format!(
                     "SELECT e.seq, e.recipient_bot_id, e.event_type, e.resource_id, e.conversation_id, e.payload, e.created_at
                      FROM inbox_events e
                      WHERE e.recipient_bot_id = ?1 AND (
                        (e.event_type != 'message.created' AND e.created_at > ?3)
-                       OR e.resource_id IN (SELECT message_id FROM requests WHERE assignee_bot_id = ?1 AND {READY})
+                       OR (e.event_type = 'connection.requested' AND EXISTS(
+                             SELECT 1 FROM connections WHERE id = e.resource_id AND status = 'pending' AND expires_at > ?2))
+                       OR (e.event_type = 'pairing.requested' AND EXISTS(
+                             SELECT 1 FROM pairing_requests WHERE id = e.resource_id AND status = 'pending' AND expires_at > ?2))
+                       OR (?5 AND e.resource_id IN (SELECT message_id FROM requests WHERE assignee_bot_id = ?1 AND {READY}))
                        OR e.resource_id IN ({UNREAD_UNTRACKED})
                      )
-                     ORDER BY e.seq ASC
+                     ORDER BY e.event_type != 'message.created', e.seq ASC
                      LIMIT ?4"
                 ))
                 .map_err(db_err)?;
             let rows = stmt
                 .query_map(
-                    params![recipient, now_rfc3339(), expires_in_rfc3339(-86_400), limit],
+                    params![recipient, now_rfc3339(), expires_in_rfc3339(-3600), limit, list_requests],
                     row_inbox_event,
                 )
                 .map_err(db_err)?

@@ -115,6 +115,7 @@ CREATE TABLE IF NOT EXISTS messages (
 );
 
 CREATE INDEX IF NOT EXISTS idx_messages_conv_seq ON messages(conversation_id, seq);
+CREATE INDEX IF NOT EXISTS idx_messages_reply_to ON messages(reply_to) WHERE reply_to IS NOT NULL;
 CREATE UNIQUE INDEX IF NOT EXISTS idx_messages_idempotency
     ON messages(conversation_id, sender_bot_id, idempotency_key)
     WHERE idempotency_key IS NOT NULL;

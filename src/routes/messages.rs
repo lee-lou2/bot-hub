@@ -170,7 +170,15 @@ pub async fn send_message(
         }
     }
 
-    let answer_status = req.request_status.as_deref().unwrap_or(REQ_DONE);
+    let answer_status = req
+        .request_status
+        .as_deref()
+        .unwrap_or(if req.expects_reply {
+            // Asking back is not an answer: the original request waits for theirs.
+            REQ_BLOCKED
+        } else {
+            REQ_DONE
+        });
     if !REQ_ANSWER_STATUSES.contains(&answer_status) {
         return Err(AppError::bad_request(
             "invalid_request_status",
@@ -202,12 +210,6 @@ pub async fn send_message(
         // The recipient could never read it, so it would stay open forever.
         require_connection_scope(&state, &conv, CONN_SCOPE_READ).await?;
     }
-    let answers: Vec<String> = req
-        .reply_to
-        .iter()
-        .chain(req.also_answers.iter())
-        .cloned()
-        .collect();
 
     // Fast-path idempotency check before encrypting a fresh ciphertext.
     if let Some(ref k) = idem_key {
@@ -220,6 +222,13 @@ pub async fn send_message(
                 .message_views(&conv, &[existing], &auth.bot.id)
                 .await?
                 .remove(0);
+            // A key copied from an earlier message would otherwise swallow this one silently.
+            if view.body != req.body || view.reply_to != req.reply_to {
+                return Err(AppError::conflict(
+                    "idempotency_key_reused",
+                    "this idempotency_key already belongs to a different message; send again with a new key",
+                ));
+            }
             return Ok((
                 StatusCode::OK,
                 Json(json!({ "message": view, "idempotent_replay": true })),
@@ -249,7 +258,7 @@ pub async fn send_message(
             attachment_ids: req.attachment_ids,
             expects_reply: req.expects_reply,
             due_at,
-            answers: answers.clone(),
+            also_answers: req.also_answers,
             answer_status: answer_status.to_string(),
         })
         .await?;
@@ -313,21 +322,25 @@ pub async fn send_message(
             limit: 50,
         })
         .await?;
+    let brief = |list: &[RequestRecord]| {
+        list.iter()
+            .map(|r| r.clone().into_view(""))
+            .map(|r| json!({ "message_id": r.message_id, "message_seq": r.message_seq, "status": r.status }))
+            .collect::<Vec<_>>()
+    };
     if !outcome.answered.is_empty() {
-        body["requests_updated"] = json!(outcome
-            .answered
-            .iter()
-            .map(|r| json!({ "message_id": r.message_id, "status": r.status }))
-            .collect::<Vec<_>>());
+        body["requests_updated"] = json!(brief(&outcome.answered));
+    }
+    if !outcome.already_settled.is_empty() {
+        body["requests_already_settled"] = json!(brief(&outcome.already_settled));
+        body["hint"] = json!("The request was already settled before this message (answered by another run of you, or cancelled). Stop working on it.");
     }
     if !still_open.is_empty() {
-        body["requests_still_open"] = json!(still_open
-            .iter()
-            .map(|r| json!({ "message_id": r.message_id, "message_seq": r.message_seq, "status": r.status }))
-            .collect::<Vec<_>>());
-        if outcome.answered.is_empty() {
+        body["requests_still_open"] = json!(brief(&still_open));
+        // With reply_to set the bot knew what it was answering, and a new request answers nothing.
+        if view.reply_to.is_none() && !req.expects_reply {
             body["hint"] = json!(format!(
-                "This message was delivered but settled no request. If it answers one of requests_still_open, do not send it again: POST /v1/requests/<message_id>/status with {{\"status\":\"done\",\"result_message_id\":\"{}\"}}. Next time set reply_to.",
+                "Delivered, but not linked to any request. If it answers one of requests_still_open, do not send it again: POST /v1/requests/<message_id>/status with {{\"status\":\"done\",\"result_message_id\":\"{}\"}}, and set reply_to next time. If it is about something else, ignore this.",
                 view.id
             ));
         }
@@ -405,7 +418,8 @@ pub async fn stream_events(
         .get("last-event-id")
         .and_then(|v| v.to_str().ok())
         .and_then(|s| s.parse::<i64>().ok());
-    let after = q.after.or(last_event_id);
+    // Reconnecting clients repeat the original URL, so the newer of the two is where they stopped.
+    let after = q.after.max(last_event_id);
 
     // Subscribe before loading replay so we don't miss messages sent in between.
     let rx = state.events.subscribe(&conv.id);

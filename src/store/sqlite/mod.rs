@@ -27,12 +27,12 @@ use crate::{
         StoredMessage, UploadSessionRecord,
     },
     store::{
-        ApproveOutcome, ApprovePairingInput, ApprovePairingOutcome, ClaimPairingOutcome,
-        CreateApiKeyInput, CreateConnectionInput, CreateInviteInput, CreatePairingRequestInput,
-        CreatePairingTicketInput, CreateUploadSessionInput, DisableBotOutcome, ExpiredMediaCleanup,
-        InsertAttachmentInput, InsertMessageInput, InsertMessageOutcome, ListRequestsFilter,
-        MediaStorageUsage, RegisterBotDirectInput, RegisterBotInput, Store, UpdateBotProfileInput,
-        UpdateRequestInput,
+        ApproveOutcome, ApprovePairingInput, ApprovePairingOutcome, ClaimOutcome,
+        ClaimPairingOutcome, CreateApiKeyInput, CreateConnectionInput, CreateInviteInput,
+        CreatePairingRequestInput, CreatePairingTicketInput, CreateUploadSessionInput,
+        DisableBotOutcome, ExpiredMediaCleanup, InsertAttachmentInput, InsertMessageInput,
+        InsertMessageOutcome, ListRequestsFilter, MediaStorageUsage, RegisterBotDirectInput,
+        RegisterBotInput, Store, UpdateBotProfileInput, UpdateRequestInput,
     },
 };
 
@@ -84,6 +84,7 @@ impl SqliteStore {
             ensure_column(&tx, "bots", "role", "TEXT NOT NULL DEFAULT 'member'")?;
             ensure_column(&tx, "bots", "last_seen_at", "TEXT")?;
             ensure_column(&tx, "bots", "last_polled_at", "TEXT")?;
+            ensure_column(&tx, "bots", "last_claim_at", "TEXT")?;
             ensure_column(&tx, "pairing_requests", "approver_bot_id", "TEXT")?;
             ensure_column(&tx, "pairing_requests", "ticket_id", "TEXT")?;
             ensure_column(&tx, "pairing_requests", "scopes", "TEXT")?;
@@ -375,9 +376,12 @@ impl Store for SqliteStore {
         conversation_id: Option<&str>,
         limit: i64,
         lease_secs: i64,
-    ) -> AppResult<(Vec<RequestRecord>, i64)> {
+    ) -> AppResult<ClaimOutcome> {
         self.claim_requests(bot_id, conversation_id, limit, lease_secs)
             .await
+    }
+    async fn request_thread(&self, message_id: &str) -> AppResult<Vec<StoredMessage>> {
+        self.request_thread(message_id).await
     }
     async fn update_request(&self, input: UpdateRequestInput) -> AppResult<RequestRecord> {
         self.update_request(input).await

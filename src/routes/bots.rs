@@ -205,7 +205,7 @@ pub async fn get_pending(
         // Bots often wake from an old saved routine; tell them what to do next.
         return Ok(Json(json!({
             "pending": true,
-            "next": "POST /v1/requests/claim for work, then GET /v1/inbox (no `after`) for everything else waiting",
+            "next": "POST /v1/requests/claim for work (answer each with reply_to), then GET /v1/inbox without `after` for the other messages. Full steps: /llms.txt",
         })));
     }
     Ok(Json(json!({ "pending": false })))

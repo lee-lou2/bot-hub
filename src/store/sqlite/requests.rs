@@ -5,20 +5,25 @@ use rusqlite::{params, params_from_iter, Connection, OptionalExtension, Row, Tra
 use crate::{
     error::{AppError, AppResult},
     models::{
-        expires_in_rfc3339, is_request_active, now_rfc3339, RequestRecord, REQ_BLOCKED,
-        REQ_CANCELLED, REQ_DECLINED, REQ_DONE, REQ_IN_PROGRESS, REQ_OPEN,
+        expires_in_rfc3339, is_expired, is_request_active, now_rfc3339, RequestRecord,
+        StoredMessage, REQ_BLOCKED, REQ_CANCELLED, REQ_DECLINED, REQ_DONE, REQ_IN_PROGRESS,
+        REQ_MAX_ATTEMPTS, REQ_OPEN,
     },
-    store::{ListRequestsFilter, UpdateRequestInput, REQUEST_LEASE_SECS},
+    store::{ClaimOutcome, ListRequestsFilter, UpdateRequestInput, REQUEST_LEASE_SECS},
 };
 
-use super::{row::db_err, SqliteStore};
+use super::{
+    row::{db_err, row_message, SELECT_MESSAGE},
+    SqliteStore,
+};
 
 const SELECT_REQUEST: &str = "SELECT message_id, message_seq, conversation_id, requester_bot_id, assignee_bot_id, status, due_at, hidden_until, attempts, result_message_id, created_at, updated_at FROM requests";
 
-/// Waiting to be worked on right now: not settled, not blocked, and not hidden by a claim or a
-/// recent read. `?2` is the current time.
+/// Waiting to be worked on right now: not settled, not blocked, not hidden by a claim or a recent
+/// read, and not handed out so often that repeating it is pointless. `?2` is the current time.
 pub(super) const READY: &str =
-    "status IN ('open', 'in_progress') AND (hidden_until IS NULL OR hidden_until <= ?2)";
+    "status IN ('open', 'in_progress') AND (hidden_until IS NULL OR hidden_until <= ?2) AND attempts < 10";
+const _: () = assert!(REQ_MAX_ATTEMPTS == 10, "keep READY in step");
 
 fn row_request(row: &Row<'_>) -> rusqlite::Result<RequestRecord> {
     Ok(RequestRecord {
@@ -110,46 +115,124 @@ fn set_status_tx(
     Ok(())
 }
 
-/// Applies a reply to each active request it answers. Ids that are not active requests assigned
-/// to the sender in this conversation are skipped: the reply itself must still be delivered.
-pub(super) fn answer_requests_tx(
+/// The requests a message is about, nearest first, found by walking up its reply chain: answering a
+/// follow-up counts as answering the request it follows.
+fn requests_of_thread_tx(conn: &Connection, message_id: &str) -> AppResult<Vec<RequestRecord>> {
+    let mut found = Vec::new();
+    let mut next = Some(message_id.to_string());
+    for _ in 0..10 {
+        let Some(id) = next else { break };
+        found.extend(fetch_request_tx(conn, &id)?);
+        next = conn
+            .query_row(
+                "SELECT reply_to FROM messages WHERE id = ?1",
+                params![id],
+                |r| r.get::<_, Option<String>>(0),
+            )
+            .optional()
+            .map_err(db_err)?
+            .flatten();
+    }
+    Ok(found)
+}
+
+/// Applies a message to the requests it is about. From the assignee it answers the nearest one.
+/// From the requester, replying where a request is blocked supplies what was missing, so that
+/// request reopens. Returns the changed requests and those that were already settled; neither ever
+/// stops delivery.
+pub(super) fn apply_reply_tx(
     conn: &Connection,
-    conversation_id: &str,
-    sender_bot_id: &str,
-    message_ids: &[String],
+    msg: &StoredMessage,
+    also_answers: &[String],
     status: &str,
-    result_message_id: &str,
     now: &str,
-) -> AppResult<Vec<RequestRecord>> {
-    let mut changed = Vec::new();
-    for id in message_ids {
-        let Some(req) = fetch_request_tx(conn, id)? else {
+) -> AppResult<(Vec<RequestRecord>, Vec<RequestRecord>)> {
+    let (mut changed, mut settled) = (Vec::new(), Vec::new());
+    for id in msg.reply_to.iter().chain(also_answers) {
+        let thread: Vec<RequestRecord> = requests_of_thread_tx(conn, id)?
+            .into_iter()
+            .filter(|r| r.conversation_id == msg.conversation_id && r.message_id != msg.id)
+            .collect();
+        if thread.is_empty() && also_answers.contains(id) {
+            return Err(AppError::bad_request(
+                "invalid_also_answers",
+                format!("'{id}' is not a request; use the message ids (msg_...) of the requests this answers"),
+            ));
+        }
+        for req in &thread {
+            // Only a complete reply supplies something: "I passed it on" leaves the request blocked.
+            if status == REQ_DONE
+                && req.requester_bot_id == msg.sender_bot_id
+                && req.status == REQ_BLOCKED
+            {
+                reopen_tx(conn, &req.message_id, now)?;
+                changed.extend(fetch_request_tx(conn, &req.message_id)?);
+            }
+        }
+        let Some(req) = thread
+            .into_iter()
+            .find(|r| r.assignee_bot_id == msg.sender_bot_id)
+        else {
             continue;
         };
-        if req.conversation_id != conversation_id
-            || req.assignee_bot_id != sender_bot_id
-            || !is_request_active(&req.status)
-        {
+        if !is_request_active(&req.status) {
+            if !changed
+                .iter()
+                .any(|c: &RequestRecord| c.message_id == req.message_id)
+            {
+                settled.push(req);
+            }
             continue;
         }
         if status == REQ_IN_PROGRESS {
+            // Never shorten a longer claim the bot already holds.
             let lease = expires_in_rfc3339(REQUEST_LEASE_SECS);
-            set_status_tx(conn, id, status, Some(&lease), None, now)?;
+            let held = req
+                .hidden_until
+                .filter(|h| req.status == REQ_IN_PROGRESS && *h > lease);
+            let until = held.unwrap_or(lease);
+            set_status_tx(conn, &req.message_id, status, Some(&until), None, now)?;
         } else {
-            set_status_tx(conn, id, status, None, Some(result_message_id), now)?;
+            set_status_tx(conn, &req.message_id, status, None, Some(&msg.id), now)?;
         }
-        changed.extend(fetch_request_tx(conn, id)?);
+        changed.extend(fetch_request_tx(conn, &req.message_id)?);
     }
-    Ok(changed)
+    Ok((changed, settled))
+}
+
+fn reopen_tx(conn: &Connection, message_id: &str, now: &str) -> AppResult<()> {
+    conn.execute(
+        "UPDATE requests SET status = 'open', hidden_until = NULL, attempts = 0,
+                result_message_id = NULL, updated_at = ?2
+         WHERE message_id = ?1",
+        params![message_id, now],
+    )
+    .map_err(db_err)?;
+    Ok(())
+}
+
+/// Whether the bot takes its requests with `claim` (as opposed to reading them from the inbox).
+pub(super) fn takes_claims(conn: &Connection, bot_id: &str) -> AppResult<bool> {
+    conn.query_row(
+        "SELECT COALESCE(last_claim_at > ?2, 0) FROM bots WHERE id = ?1",
+        params![bot_id, expires_in_rfc3339(-86_400)],
+        |r| r.get(0),
+    )
+    .map_err(db_err)
 }
 
 /// Reading is not answering: a request read with `/ack` stays open and is raised again later.
+/// Only for bots that never claim. For the others a claim already says what is being worked on, and
+/// acking a later message must not hide requests they have not taken yet.
 pub(super) fn defer_read_requests_tx(
     conn: &Connection,
     conversation_id: &str,
     bot_id: &str,
     up_to_seq: i64,
 ) -> AppResult<()> {
+    if takes_claims(conn, bot_id)? {
+        return Ok(());
+    }
     let now = now_rfc3339();
     let mut stmt = conn
         .prepare(&format!(
@@ -211,8 +294,11 @@ impl SqliteStore {
             let mut stmt = conn
                 .prepare(&format!(
                     "{SELECT_REQUEST}
-                     WHERE {who} = ?1 AND message_seq > ?2 AND status IN ({statuses})
+                     WHERE {who} = ?1 AND message_seq > ?2
                        AND (?3 IS NULL OR conversation_id = ?3)
+                       AND CASE WHEN status IN ('open', 'in_progress') AND (hidden_until IS NULL OR hidden_until <= ?5)
+                                THEN CASE WHEN attempts >= {REQ_MAX_ATTEMPTS} THEN 'blocked' ELSE 'open' END
+                                ELSE status END IN ({statuses})
                      ORDER BY message_seq ASC LIMIT ?4"
                 ))
                 .map_err(db_err)?;
@@ -222,7 +308,7 @@ impl SqliteStore {
                         filter.bot_id,
                         filter.after_seq,
                         filter.conversation_id,
-                        filter.limit
+                        filter.limit, now_rfc3339()
                     ],
                     row_request,
                 )
@@ -274,7 +360,7 @@ impl SqliteStore {
         conversation_id: Option<&str>,
         limit: i64,
         lease_secs: i64,
-    ) -> AppResult<(Vec<RequestRecord>, i64)> {
+    ) -> AppResult<ClaimOutcome> {
         let bot_id = bot_id.to_string();
         let conv_id = conversation_id.map(str::to_string);
         self.with_conn(move |conn| {
@@ -310,8 +396,32 @@ impl SqliteStore {
                 claimed.extend(fetch_request_tx(&tx, id)?);
             }
             let remaining = ids.len() as i64 - claimed.len() as i64;
+            let held: i64 = tx
+                .query_row(
+                    "SELECT COUNT(*) FROM requests WHERE assignee_bot_id = ?1 AND status = 'in_progress' AND hidden_until > ?2",
+                    params![bot_id, now],
+                    |r| r.get(0),
+                )
+                .map_err(db_err)?;
+            let blocked: i64 = tx
+                .query_row(
+                    "SELECT COUNT(*) FROM requests WHERE assignee_bot_id = ?1 AND status = 'blocked'",
+                    params![bot_id],
+                    |r| r.get(0),
+                )
+                .map_err(db_err)?;
+            tx.execute(
+                "UPDATE bots SET last_claim_at = ?2 WHERE id = ?1",
+                params![bot_id, now],
+            )
+            .map_err(db_err)?;
             tx.commit().map_err(db_err)?;
-            Ok((claimed, remaining))
+            Ok(ClaimOutcome {
+                held: held - claimed.len() as i64,
+                claimed,
+                remaining,
+                blocked,
+            })
         })
         .await
     }
@@ -337,11 +447,25 @@ impl SqliteStore {
             } else {
                 // The requester judges the outcome: accept it, send it back, or drop it.
                 match to {
-                    REQ_OPEN => req.status != REQ_OPEN,
+                    // Also lifts the grace period after a read, and the attempt limit.
+                    REQ_OPEN => {
+                        req.status != REQ_OPEN
+                            || req.hidden_until.is_some()
+                            || req.attempts >= REQ_MAX_ATTEMPTS
+                    }
                     REQ_DONE | REQ_CANCELLED => active,
                     _ => false,
                 }
             };
+            // Reopening would hand work that is still being done to a second run.
+            let claimed = req.status == REQ_IN_PROGRESS
+                && !req.hidden_until.as_deref().is_none_or(is_expired);
+            if !is_assignee && to == REQ_OPEN && claimed {
+                return Err(AppError::conflict(
+                    "request_in_progress",
+                    "the assignee is working on this request; cancel it, or wait until claimed_until",
+                ));
+            }
             if !allowed {
                 return Err(AppError::conflict(
                     "invalid_request_transition",
@@ -356,8 +480,8 @@ impl SqliteStore {
                 let own_reply: Option<i64> = match &input.result_message_id {
                     Some(mid) => tx
                         .query_row(
-                            "SELECT 1 FROM messages WHERE id = ?1 AND conversation_id = ?2 AND sender_bot_id = ?3",
-                            params![mid, req.conversation_id, input.actor_bot_id],
+                            "SELECT 1 FROM messages WHERE id = ?1 AND conversation_id = ?2 AND sender_bot_id = ?3 AND seq > ?4",
+                            params![mid, req.conversation_id, input.actor_bot_id, req.message_seq],
                             |r| r.get(0),
                         )
                         .optional()
@@ -385,13 +509,44 @@ impl SqliteStore {
                     "cannot reopen a request in a closed conversation",
                 ));
             }
-            let lease = (to == REQ_IN_PROGRESS).then(|| expires_in_rfc3339(input.lease_secs));
-            let result = is_assignee.then_some(input.result_message_id.as_deref()).flatten();
-            set_status_tx(&tx, &req.message_id, to, lease.as_deref(), result, &now)?;
+            if to == REQ_OPEN && !is_assignee {
+                reopen_tx(&tx, &req.message_id, &now)?;
+            } else {
+                let lease = (to == REQ_IN_PROGRESS).then(|| expires_in_rfc3339(input.lease_secs));
+                let result = is_assignee
+                    .then_some(input.result_message_id.as_deref())
+                    .flatten();
+                set_status_tx(&tx, &req.message_id, to, lease.as_deref(), result, &now)?;
+            }
             let updated = fetch_request_tx(&tx, &req.message_id)?
                 .ok_or_else(|| AppError::internal("request disappeared"))?;
             tx.commit().map_err(db_err)?;
             Ok(updated)
+        })
+        .await
+    }
+
+    /// What was already said about a request: replies to it and replies to those, oldest first.
+    pub(super) async fn request_thread(&self, message_id: &str) -> AppResult<Vec<StoredMessage>> {
+        let id = message_id.to_string();
+        self.with_conn(move |conn| {
+            let mut stmt = conn
+                .prepare(&format!(
+                    "{SELECT_MESSAGE} WHERE id IN (
+                         WITH RECURSIVE thread(id, depth) AS (
+                             SELECT id, 1 FROM messages WHERE reply_to = ?1
+                             UNION SELECT m.id, t.depth + 1 FROM messages m JOIN thread t ON m.reply_to = t.id WHERE t.depth < 8
+                         ) SELECT id FROM thread
+                     ) ORDER BY seq DESC LIMIT 10"
+                ))
+                .map_err(db_err)?;
+            let mut rows = stmt
+                .query_map(params![id], row_message)
+                .map_err(db_err)?
+                .collect::<Result<Vec<_>, _>>()
+                .map_err(db_err)?;
+            rows.reverse();
+            Ok(rows)
         })
         .await
     }

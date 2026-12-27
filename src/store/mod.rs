@@ -165,8 +165,8 @@ pub struct InsertMessageInput {
     /// Track this message as a request the other member must answer.
     pub expects_reply: bool,
     pub due_at: Option<String>,
-    /// Requests this message answers, and the status to give them.
-    pub answers: Vec<String>,
+    /// Requests this message answers besides `reply_to`, and the status to give them all.
+    pub also_answers: Vec<String>,
     pub answer_status: String,
 }
 
@@ -175,7 +175,20 @@ pub struct InsertMessageOutcome {
     pub message: StoredMessage,
     pub attachments: Vec<StoredAttachment>,
     pub created: bool,
+    /// Requests this message changed, and those it was about that were already settled.
     pub answered: Vec<RequestRecord>,
+    pub already_settled: Vec<RequestRecord>,
+}
+
+#[derive(Debug, Clone)]
+pub struct ClaimOutcome {
+    pub claimed: Vec<RequestRecord>,
+    /// Ready but not taken in this call.
+    pub remaining: i64,
+    /// Already claimed earlier and not answered yet.
+    pub held: i64,
+    /// Waiting for something the assignee said it needs.
+    pub blocked: i64,
 }
 
 /// How long a claimed request stays hidden from other runs of the same bot.
@@ -370,14 +383,14 @@ pub trait Store: Send + Sync {
         &self,
         message_ids: &[String],
     ) -> AppResult<HashMap<String, RequestRecord>>;
-    /// Returns the claimed requests and how many more are ready.
     async fn claim_requests(
         &self,
         bot_id: &str,
         conversation_id: Option<&str>,
         limit: i64,
         lease_secs: i64,
-    ) -> AppResult<(Vec<RequestRecord>, i64)>;
+    ) -> AppResult<ClaimOutcome>;
+    async fn request_thread(&self, message_id: &str) -> AppResult<Vec<StoredMessage>>;
     async fn update_request(&self, input: UpdateRequestInput) -> AppResult<RequestRecord>;
 
     async fn insert_attachment(

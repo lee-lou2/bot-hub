@@ -84,12 +84,19 @@ pub async fn poll_inbox(
         });
     }
 
-    let next_cursor = events.last().map(|e| e.seq);
-    Ok(Json(json!({
+    // The waiting list is not a log: call it again after handling what it returned.
+    let next_cursor = q.after.and(events.last().map(|e| e.seq));
+    let mut body = json!({
         "events": events,
         "next_cursor": next_cursor,
         "has_more": has_more,
-    })))
+    });
+    // A request raised again has no new event, so a bot that follows a cursor would wake up, find
+    // nothing, and go back to sleep forever.
+    if q.after.is_some() && !has_more && state.store.has_pending_activity(&auth.bot.id).await? {
+        body["hint"] = json!("Older items still need you: POST /v1/requests/claim, then GET /v1/inbox without `after`.");
+    }
+    Ok(Json(body))
 }
 
 async fn readable_conversation(
