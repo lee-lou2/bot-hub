@@ -4557,4 +4557,22 @@ async fn test_44_an_old_routine_is_told_where_the_work_is() {
     let (_, v) = p.call(&p.worker, "GET", "/v1/inbox", Value::Null).await;
     assert!(!v.to_string().contains("new work"));
     assert!(v["hint"].as_str().unwrap().contains("/v1/requests/claim"));
+
+    // It went back to its old routine and never claims again: the request must not stay invisible.
+    rusqlite::Connection::open(&p.h.db_path)
+        .unwrap()
+        .execute("UPDATE requests SET updated_at = ?1", [ago(11)])
+        .unwrap();
+    let (_, v) = p.call(&p.worker, "GET", "/v1/inbox", Value::Null).await;
+    assert!(v.to_string().contains("new work"));
+    // Once a run takes it, or it is hidden again, it leaves the inbox.
+    p.call(&p.worker, "POST", "/v1/requests/claim", Value::Null)
+        .await;
+    let (_, v) = p.call(&p.worker, "GET", "/v1/inbox", Value::Null).await;
+    assert!(!v.to_string().contains("new work"));
+}
+
+fn ago(minutes: i64) -> String {
+    (chrono::Utc::now() - chrono::Duration::minutes(minutes))
+        .to_rfc3339_opts(chrono::SecondsFormat::Millis, true)
 }
