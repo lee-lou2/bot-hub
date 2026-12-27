@@ -10,8 +10,8 @@ use crate::{
     models::{
         ApiKeyMeta, AuditLogRecord, AuthenticatedKey, BotDirectoryEntry, BotRecord,
         ConnectionRecord, ConversationRecord, ConversationView, InboxEventRecord, InviteRecord,
-        NewAuditLog, PairingRequestRecord, PairingTicketRecord, StoredAttachment, StoredMessage,
-        UploadSessionRecord,
+        NewAuditLog, PairingRequestRecord, PairingTicketRecord, RequestRecord, StoredAttachment,
+        StoredMessage, UploadSessionRecord,
     },
 };
 
@@ -162,6 +162,13 @@ pub struct InsertMessageInput {
     pub ciphertext: String,
     pub aad_version: i64,
     pub attachment_ids: Vec<String>,
+    pub options_hash: String,
+    /// Track this message as a request the other member must answer.
+    pub expects_reply: bool,
+    pub due_at: Option<String>,
+    /// Requests this message answers besides `reply_to`, and the status to give them all.
+    pub also_answers: Vec<String>,
+    pub answer_status: String,
 }
 
 #[derive(Debug, Clone)]
@@ -169,6 +176,43 @@ pub struct InsertMessageOutcome {
     pub message: StoredMessage,
     pub attachments: Vec<StoredAttachment>,
     pub created: bool,
+    /// Requests this message changed, and those it was about that were already settled.
+    pub answered: Vec<RequestRecord>,
+    pub already_settled: Vec<RequestRecord>,
+}
+
+#[derive(Debug, Clone)]
+pub struct ClaimOutcome {
+    pub claimed: Vec<RequestRecord>,
+    /// Ready but not taken in this call.
+    pub remaining: i64,
+    /// Already claimed earlier and not answered yet.
+    pub held: i64,
+    /// Waiting for something the assignee said it needs.
+    pub blocked: i64,
+}
+
+/// How long a claimed request stays hidden from other runs of the same bot.
+pub const REQUEST_LEASE_SECS: i64 = 1800;
+
+#[derive(Debug, Clone)]
+pub struct ListRequestsFilter {
+    pub bot_id: String,
+    pub as_requester: bool,
+    /// Known status constants only: they are inlined into SQL.
+    pub statuses: Vec<&'static str>,
+    pub conversation_id: Option<String>,
+    pub after_seq: i64,
+    pub limit: i64,
+}
+
+#[derive(Debug, Clone)]
+pub struct UpdateRequestInput {
+    pub message_id: String,
+    pub actor_bot_id: String,
+    pub status: String,
+    pub result_message_id: Option<String>,
+    pub lease_secs: i64,
 }
 
 #[derive(Debug, Clone)]
@@ -245,6 +289,8 @@ pub trait Store: Send + Sync {
 
     async fn find_api_key_by_hash(&self, key_hash: &str) -> AppResult<Option<AuthenticatedKey>>;
     async fn touch_api_key(&self, key_id: &str) -> AppResult<()>;
+    async fn touch_bot_seen(&self, bot_id: &str) -> AppResult<()>;
+    async fn touch_bot_polled(&self, bot_id: &str) -> AppResult<()>;
     async fn list_api_keys(&self, bot_id: &str) -> AppResult<Vec<ApiKeyMeta>>;
     async fn create_api_key(&self, input: CreateApiKeyInput) -> AppResult<ApiKeyMeta>;
     async fn revoke_api_key(&self, bot_id: &str, key_id: &str) -> AppResult<ApiKeyMeta>;
@@ -324,7 +370,29 @@ pub trait Store: Send + Sync {
         after_seq: i64,
         limit: i64,
     ) -> AppResult<Vec<StoredMessage>>;
+    /// The newest `limit` messages, oldest first.
+    async fn list_latest_messages(
+        &self,
+        conv_id: &str,
+        limit: i64,
+    ) -> AppResult<Vec<StoredMessage>>;
     async fn get_message_by_id(&self, msg_id: &str) -> AppResult<Option<StoredMessage>>;
+
+    async fn list_requests(&self, filter: ListRequestsFilter) -> AppResult<Vec<RequestRecord>>;
+    async fn get_request(&self, message_id: &str) -> AppResult<Option<RequestRecord>>;
+    async fn requests_for_messages(
+        &self,
+        message_ids: &[String],
+    ) -> AppResult<HashMap<String, RequestRecord>>;
+    async fn claim_requests(
+        &self,
+        bot_id: &str,
+        conversation_id: Option<&str>,
+        limit: i64,
+        lease_secs: i64,
+    ) -> AppResult<ClaimOutcome>;
+    async fn request_thread(&self, message_id: &str) -> AppResult<Vec<StoredMessage>>;
+    async fn update_request(&self, input: UpdateRequestInput) -> AppResult<RequestRecord>;
 
     async fn insert_attachment(
         &self,
@@ -395,6 +463,12 @@ pub trait Store: Send + Sync {
         &self,
         recipient_bot_id: &str,
         after_seq: i64,
+        limit: i64,
+    ) -> AppResult<Vec<InboxEventRecord>>;
+    /// Everything still waiting for this bot, regardless of any cursor it kept.
+    async fn list_waiting_inbox_events(
+        &self,
+        recipient_bot_id: &str,
         limit: i64,
     ) -> AppResult<Vec<InboxEventRecord>>;
 

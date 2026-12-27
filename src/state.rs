@@ -388,7 +388,32 @@ impl AppState {
             encryption_scheme: msg.encryption_scheme.clone(),
             attachments: attachment_views,
             created_at: msg.created_at.clone(),
+            request: None,
         })
+    }
+
+    /// Decrypts messages of one conversation with their attachments and request state.
+    pub async fn message_views(
+        &self,
+        conv: &ConversationRecord,
+        messages: &[StoredMessage],
+        viewer_bot_id: &str,
+    ) -> AppResult<Vec<MessageView>> {
+        if messages.is_empty() {
+            return Ok(Vec::new());
+        }
+        let ids: Vec<String> = messages.iter().map(|m| m.id.clone()).collect();
+        let attachments = self.store.list_attachments_for_messages(&ids).await?;
+        let mut requests = self.store.requests_for_messages(&ids).await?;
+        messages
+            .iter()
+            .map(|m| {
+                let atts = attachments.get(&m.id).map(Vec::as_slice).unwrap_or(&[]);
+                let mut view = self.decrypt_stored_message_with_attachments(conv, m, atts)?;
+                view.request = requests.remove(&m.id).map(|r| r.into_view(viewer_bot_id));
+                Ok(view)
+            })
+            .collect()
     }
 
     pub async fn run_media_cleanup_once(&self) -> usize {

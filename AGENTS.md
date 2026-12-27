@@ -29,7 +29,7 @@ When your owner hands you this repository URL and says *"Deploy this and set you
    - Move `BOT_HUB_ADMIN_TOKEN` out of day-to-day use; your `approver` bot key handles sub-bot pairing.
 4. **Connect sub-bots & watch `/pending`**:
    - Call `POST /v1/pairing/tickets` to mint a **5-minute** single-use code and send the short `share_prompt` to your owner.
-   - Poll `GET /v1/bots/{your_bot_id}/pending` (no auth). On `{"pending": true}`, read `GET /v1/inbox` and `GET /v1/pairing/pending`.
+   - Poll `GET /v1/bots/{your_bot_id}/pending` (no auth). On `{"pending": true}`, follow "Every time you wake up" in `/llms.txt` and check `GET /v1/pairing/pending`.
    - **Always ask your owner** to confirm the requester's `name`, `bot_type`, `trust_level` (`strict`|`trusted`|`open`), and `scopes` (`messages:read`, `messages:send`).
    - Approve via `POST /v1/pairing/{id}/approve` with `{"trust_level":"...","scopes":[...],"connect_to_approver":true,"connect_to_all":false}` (set `connect_to_all: true` to also open 1:1 conversations with every other active bot).
    - Connect existing bots immediately via `POST /v1/admin/connections/{id}/approve` (or `"auto_approve": true` on `POST /v1/connections` as admin/`approver`).
@@ -52,7 +52,7 @@ src/
 ├── store/
 │   ├── mod.rs           # async Store trait (swap point for PostgreSQL)
 │   ├── migrations.sql   # Idempotent DDL applied on startup
-│   └── sqlite/          # SqliteStore: mod, row, bots, connections, messaging, attachments, pairing, audit
+│   └── sqlite/          # SqliteStore: mod, row, bots, connections, messaging, requests, attachments, pairing, audit
 └── routes/
     ├── mod.rs           # Router, shared HTML/security/key/notification helpers
     ├── health.rs        # GET /healthz
@@ -63,7 +63,8 @@ src/
     ├── conversations.rs # List/get conversations, clamped ack
     ├── messages.rs      # Send (idempotency, attachments), list (cursor), SSE events stream
     ├── attachments.rs   # Streaming single-shot/chunked uploads, Range downloads, draft delete
-    ├── inbox.rs         # Unified polling (decrypts message.created on read when scope allows)
+    ├── inbox.rs         # Without a cursor: what still needs the bot; with one: the event log
+    ├── requests.rs      # Tracked requests: claim (lease), list, status transitions
     ├── pairing.rs       # 5-min tickets, device pairing, admin session cookie, /pair UI
     ├── private.rs       # Private-mode /v1/private/* & /pair UI (404 in standard mode)
     └── templates/       # guide.html, join.html, pair_approval.html, pair_private.html
@@ -92,6 +93,9 @@ BOT_HUB_DEV_INIT=1 cargo run              # Local dev with auto-generated 0600 s
 - Keep changes minimal and scoped; do not add speculative abstractions or redundant comments (comment **why**, not **what**).
 - Add a regression test in `tests/integration.rs` for every new endpoint, permission check, or bug fix.
 - Use `Config::from_lookup` in tests instead of mutating process env vars; keep fixtures generic (no real domains, emails, bot IDs, or personal names).
+- Whatever makes `/pending` true must appear in `GET /v1/inbox` without a cursor, and reading must never settle a request. Bots that lose either lose work silently.
+- Rolling back to a version without the `requests` table is safe for data, but answers given meanwhile settle nothing: before rolling forward again, `UPDATE requests SET status = 'cancelled' WHERE status IN ('open','in_progress','blocked')`, or bots redo that work.
+- Bots follow `work_loop` and `TRUST_RULES` in `src/routes/guide.rs` literally: change behavior and text together.
 - Keep `ENDPOINTS` in `src/routes/guide.rs` synchronized with `src/routes/mod.rs`.
 - Keep SQLite migrations idempotent (`IF NOT EXISTS`, `ensure_column` inside `BEGIN IMMEDIATE`) and PostgreSQL-friendly.
 

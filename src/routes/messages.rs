@@ -1,4 +1,4 @@
-use std::{collections::HashMap, convert::Infallible, time::Duration};
+use std::{convert::Infallible, time::Duration};
 
 use axum::{
     extract::{Path, Query, State},
@@ -14,13 +14,17 @@ use uuid::Uuid;
 
 use crate::{
     auth::BotAuth,
-    crypto::SCHEME_ENVELOPE_V1,
+    crypto::{sha256_hex, SCHEME_ENVELOPE_V1},
     error::{AppError, AppJson, AppResult},
     events::LiveEvent,
     media::MediaStore,
-    models::{ConversationRecord, NewAuditLog, StoredAttachment, CONN_SCOPE_READ, CONN_SCOPE_SEND},
+    models::{
+        expires_in_rfc3339, ConversationRecord, NewAuditLog, RequestRecord, StoredMessage,
+        CONN_SCOPE_READ, CONN_SCOPE_SEND, REQ_ANSWER_STATUSES, REQ_BLOCKED, REQ_CANCELLED,
+        REQ_DONE, REQ_IN_PROGRESS, REQ_OPEN,
+    },
     state::AppState,
-    store::InsertMessageInput,
+    store::{InsertMessageInput, ListRequestsFilter},
 };
 
 #[derive(Deserialize)]
@@ -31,6 +35,15 @@ pub struct SendMessageReq {
     pub reply_to: Option<String>,
     #[serde(default)]
     pub attachment_ids: Vec<String>,
+    /// Track this message until the recipient answers it.
+    #[serde(default)]
+    pub expects_reply: bool,
+    pub due_in_secs: Option<i64>,
+    /// When replying to a request: done (default) | in_progress | blocked | declined.
+    pub request_status: Option<String>,
+    /// More requests this one reply answers, besides `reply_to`.
+    #[serde(default)]
+    pub also_answers: Vec<String>,
 }
 
 pub(crate) async fn require_member_and_conversation(
@@ -158,7 +171,71 @@ pub async fn send_message(
         }
     }
 
+    let answer_status = req
+        .request_status
+        .as_deref()
+        .unwrap_or(if req.expects_reply {
+            // Asking back is not an answer: the original request waits for theirs.
+            REQ_BLOCKED
+        } else {
+            REQ_DONE
+        });
+    if !REQ_ANSWER_STATUSES.contains(&answer_status) {
+        return Err(AppError::bad_request(
+            "invalid_request_status",
+            format!(
+                "request_status must be one of: {}",
+                REQ_ANSWER_STATUSES.join(", ")
+            ),
+        ));
+    }
+    if req.also_answers.len() > 50 {
+        return Err(AppError::bad_request(
+            "too_many_answers",
+            "also_answers accepts at most 50 message ids",
+        ));
+    }
+    let due_at = match req.due_in_secs {
+        Some(secs) if !(60..=30 * 86_400).contains(&secs) => {
+            return Err(AppError::bad_request(
+                "invalid_due",
+                "due_in_secs must be between 60 and 2592000",
+            ))
+        }
+        Some(secs) => Some(expires_in_rfc3339(secs)),
+        None => None,
+    };
+
     let conv = require_send_permission(&state, &conv_id, &auth.bot.id).await?;
+    if req.expects_reply {
+        // The recipient could never read it, so it would stay open forever.
+        require_connection_scope(&state, &conv, CONN_SCOPE_READ).await?;
+    }
+
+    let options_hash = sha256_hex(
+        &json!([
+            req.reply_to,
+            answer_status,
+            req.also_answers,
+            req.expects_reply,
+            req.attachment_ids
+        ])
+        .to_string(),
+    );
+    // A key copied from an earlier message would otherwise swallow this one silently.
+    let check_same_message = |existing: &StoredMessage, body: &str| {
+        let same = existing
+            .options_hash
+            .as_ref()
+            .is_none_or(|h| *h == options_hash);
+        if same && body == req.body {
+            return Ok(());
+        }
+        Err(AppError::conflict(
+            "idempotency_key_reused",
+            "this idempotency_key already belongs to a different message; send again with a new key",
+        ))
+    };
 
     // Fast-path idempotency check before encrypting a fresh ciphertext.
     if let Some(ref k) = idem_key {
@@ -167,12 +244,11 @@ pub async fn send_message(
             .find_message_by_idempotency(&conv_id, &auth.bot.id, k)
             .await?
         {
-            let atts_map = state
-                .store
-                .list_attachments_for_messages(std::slice::from_ref(&existing.id))
-                .await?;
-            let atts = atts_map.get(&existing.id).map(Vec::as_slice).unwrap_or(&[]);
-            let view = state.decrypt_stored_message_with_attachments(&conv, &existing, atts)?;
+            let view = state
+                .message_views(&conv, std::slice::from_ref(&existing), &auth.bot.id)
+                .await?
+                .remove(0);
+            check_same_message(&existing, &view.body)?;
             return Ok((
                 StatusCode::OK,
                 Json(json!({ "message": view, "idempotent_replay": true })),
@@ -199,54 +275,47 @@ pub async fn send_message(
             nonce: enc.nonce,
             ciphertext: enc.ciphertext,
             aad_version: enc.aad_version,
-            attachment_ids: req.attachment_ids,
+            attachment_ids: req.attachment_ids.clone(),
+            expects_reply: req.expects_reply,
+            due_at,
+            also_answers: req.also_answers.clone(),
+            options_hash: options_hash.clone(),
+            answer_status: answer_status.to_string(),
         })
         .await?;
 
-    let view = state.decrypt_stored_message_with_attachments(
-        &conv,
-        &outcome.message,
-        &outcome.attachments,
-    )?;
+    let view = state
+        .message_views(&conv, std::slice::from_ref(&outcome.message), &auth.bot.id)
+        .await?
+        .remove(0);
     if !outcome.created {
+        // Lost a race against another send with the same key.
+        check_same_message(&outcome.message, &view.body)?;
         return Ok((
             StatusCode::OK,
             Json(json!({ "message": view, "idempotent_replay": true })),
         ));
     }
 
-    // Store metadata-only inbox event (NO plaintext or filenames stored in inbox_events!).
-    let members = state.store.list_conversation_member_ids(&conv.id).await?;
-    let inbox_meta = json!({
-        "message_id": view.id,
-        "message_seq": view.seq,
-        "sender_bot_id": view.sender_bot_id,
-        "reply_to": view.reply_to,
-        "attachment_count": view.attachments.len(),
-    });
-    for member_id in members {
-        if member_id != auth.bot.id {
-            let _ = state
-                .store
-                .push_inbox_event(
-                    &member_id,
-                    "message.created",
-                    &view.id,
-                    Some(&conv.id),
-                    &inbox_meta,
-                )
-                .await;
+    let mut live = view.clone();
+    if let Some(ref mut request) = live.request {
+        // Subscribers are mostly the recipient, so stream the version that says how to answer.
+        if let Some(rec) = state.store.get_request(&view.id).await? {
+            let assignee = rec.assignee_bot_id.clone();
+            *request = rec.into_view(&assignee);
         }
     }
-
     state.events.publish(
         &conv.id,
         LiveEvent {
             event_type: "message.created".to_string(),
             id: view.seq.to_string(),
-            data: json!({ "message": view }),
+            data: json!({ "message": live }),
         },
     );
+    for request in &outcome.answered {
+        publish_request_update(&state, request);
+    }
 
     state
         .record_audit(NewAuditLog {
@@ -254,7 +323,7 @@ pub async fn send_message(
             actor_id: Some(auth.bot.id),
             action: "message.sent".to_string(),
             target_type: Some("conversation".to_string()),
-            target_id: Some(conv.id),
+            target_id: Some(conv.id.clone()),
             detail: Some(json!({
                 "message_id": outcome.message.id,
                 "seq": outcome.message.seq,
@@ -263,10 +332,62 @@ pub async fn send_message(
         })
         .await;
 
-    Ok((
-        StatusCode::CREATED,
-        Json(json!({ "message": view, "idempotent_replay": false })),
-    ))
+    let mut body = json!({ "message": view, "idempotent_replay": false });
+    // Answers that are not linked look like silence to the requester, so say so right away.
+    let still_open = state
+        .store
+        .list_requests(ListRequestsFilter {
+            bot_id: view.sender_bot_id.clone(),
+            as_requester: false,
+            statuses: vec![REQ_OPEN, REQ_IN_PROGRESS, REQ_BLOCKED],
+            conversation_id: Some(conv.id.clone()),
+            after_seq: 0,
+            limit: 50,
+        })
+        .await?;
+    let brief = |list: &[RequestRecord]| {
+        list.iter()
+            .map(|r| r.clone().into_view(""))
+            .map(|r| json!({ "message_id": r.message_id, "message_seq": r.message_seq, "status": r.status }))
+            .collect::<Vec<_>>()
+    };
+    if !outcome.answered.is_empty() {
+        body["requests_updated"] = json!(brief(&outcome.answered));
+    }
+    if !outcome.already_settled.is_empty() {
+        body["requests_unchanged"] = json!(brief(&outcome.already_settled));
+        let any = |status| outcome.already_settled.iter().any(|r| r.status == status);
+        let mine = |r: &RequestRecord| r.requester_bot_id == view.sender_bot_id;
+        body["hint"] = json!(if outcome.already_settled.iter().any(mine) {
+            "Your request was handed out 10 times without a result, so a reply does not reopen it. To try once more, POST /v1/requests/<message_id>/status with {\"status\":\"open\"}."
+        } else if any(REQ_CANCELLED) {
+            "The requester cancelled this request. Stop working on it."
+        } else {
+            "This request already had an answer, so its state did not change. The message was delivered as an addition to it."
+        });
+    }
+    if !still_open.is_empty() {
+        body["requests_still_open"] = json!(brief(&still_open));
+        // With reply_to set the bot knew what it was answering, and a new request answers nothing.
+        if view.reply_to.is_none() && !req.expects_reply && body.get("hint").is_none() {
+            body["hint"] = json!(format!(
+                "Delivered, but not linked to any request. If it answers one of requests_still_open, do not send it again: POST /v1/requests/<message_id>/status with {{\"status\":\"done\",\"result_message_id\":\"{}\"}}, and set reply_to next time. If it is about something else, ignore this.",
+                view.id
+            ));
+        }
+    }
+    Ok((StatusCode::CREATED, Json(body)))
+}
+
+pub(crate) fn publish_request_update(state: &AppState, request: &RequestRecord) {
+    state.events.publish(
+        &request.conversation_id,
+        LiveEvent {
+            event_type: "request.updated".to_string(),
+            id: String::new(),
+            data: json!({ "request": request.clone().into_view("") }),
+        },
+    );
 }
 
 #[derive(Deserialize)]
@@ -284,27 +405,22 @@ pub async fn list_messages(
     auth.require_scope("messages:read")?;
     let conv = require_member_and_conversation(&state, &conv_id, &auth.bot.id).await?;
     require_connection_scope(&state, &conv, CONN_SCOPE_READ).await?;
-    let after = q.after.unwrap_or(0).max(0);
     let limit = q.limit.unwrap_or(50).clamp(1, 200);
-    let mut rows = state
-        .store
-        .list_messages(&conv.id, after, limit + 1)
-        .await?;
+    let mut rows = match q.after {
+        Some(after) => {
+            state
+                .store
+                .list_messages(&conv.id, after.max(0), limit + 1)
+                .await?
+        }
+        // Without a cursor, the newest page: the oldest one would hide everything recent.
+        None => state.store.list_latest_messages(&conv.id, limit).await?,
+    };
     let has_more = rows.len() as i64 > limit;
     if has_more {
         rows.truncate(limit as usize);
     }
-    let msg_ids: Vec<String> = rows.iter().map(|m| m.id.clone()).collect();
-    let att_map: HashMap<String, Vec<StoredAttachment>> = if msg_ids.is_empty() {
-        HashMap::new()
-    } else {
-        state.store.list_attachments_for_messages(&msg_ids).await?
-    };
-    let mut messages = Vec::with_capacity(rows.len());
-    for row in rows {
-        let atts = att_map.get(&row.id).map(Vec::as_slice).unwrap_or(&[]);
-        messages.push(state.decrypt_stored_message_with_attachments(&conv, &row, atts)?);
-    }
+    let messages = state.message_views(&conv, &rows, &auth.bot.id).await?;
     let next_cursor = messages.last().map(|m| m.seq);
     Ok(Json(json!({
         "messages": messages,
@@ -333,7 +449,8 @@ pub async fn stream_events(
         .get("last-event-id")
         .and_then(|v| v.to_str().ok())
         .and_then(|s| s.parse::<i64>().ok());
-    let after = q.after.or(last_event_id);
+    // Reconnecting clients repeat the original URL, so the newer of the two is where they stopped.
+    let after = q.after.max(last_event_id);
 
     // Subscribe before loading replay so we don't miss messages sent in between.
     let rx = state.events.subscribe(&conv.id);
@@ -343,22 +460,13 @@ pub async fn stream_events(
     let mut max_replayed_seq: i64 = 0;
 
     if let Some(cursor) = after {
-        let missed = state
-            .store
-            .list_messages(&conv.id, cursor.max(0), 200)
-            .await?;
-        let msg_ids: Vec<String> = missed.iter().map(|m| m.id.clone()).collect();
-        let att_map: HashMap<String, Vec<StoredAttachment>> = if msg_ids.is_empty() {
-            HashMap::new()
-        } else {
-            state.store.list_attachments_for_messages(&msg_ids).await?
-        };
-        for row in missed {
-            if row.seq > max_replayed_seq {
-                max_replayed_seq = row.seq;
-            }
-            let atts = att_map.get(&row.id).map(Vec::as_slice).unwrap_or(&[]);
-            if let Ok(view) = state.decrypt_stored_message_with_attachments(&conv, &row, atts) {
+        let mut from = cursor.max(0);
+        loop {
+            let missed = state.store.list_messages(&conv.id, from, 200).await?;
+            let Some(last) = missed.last() else { break };
+            from = last.seq;
+            max_replayed_seq = from;
+            for view in state.message_views(&conv, &missed, &auth.bot.id).await? {
                 let data = serde_json::to_string(&json!({ "message": view })).unwrap_or_default();
                 initial_events.push(Ok(Event::default()
                     .event("message.created")
@@ -368,23 +476,26 @@ pub async fn stream_events(
         }
     }
 
-    let live_stream = BroadcastStream::new(rx).filter_map(move |item| match item {
-        Ok(ev) => {
-            if ev.event_type == "message.created" {
-                if let Ok(seq) = ev.id.parse::<i64>() {
-                    if seq <= max_replayed_seq {
-                        return None;
-                    }
-                }
+    let live_stream = BroadcastStream::new(rx)
+        // A lagged subscriber already lost messages. End the stream: the client reconnects with
+        // Last-Event-ID and gets them replayed.
+        .take_while(|item| item.is_ok())
+        .filter_map(move |item| {
+            let ev = item.ok()?;
+            let is_message = ev.event_type == "message.created";
+            if is_message
+                && ev
+                    .id
+                    .parse::<i64>()
+                    .is_ok_and(|seq| seq <= max_replayed_seq)
+            {
+                return None;
             }
             let data = serde_json::to_string(&ev.data).unwrap_or_default();
-            Some(Ok(Event::default()
-                .event(ev.event_type)
-                .id(ev.id)
-                .data(data)))
-        }
-        Err(_) => Some(Ok(Event::default().comment("lagged"))),
-    });
+            let event = Event::default().event(ev.event_type).data(data);
+            // Only messages carry an id, so Last-Event-ID always stays a usable message cursor.
+            Some(Ok(if is_message { event.id(ev.id) } else { event }))
+        });
 
     let stream = tokio_stream::iter(initial_events).chain(live_stream);
     Ok(Sse::new(stream).keep_alive(

@@ -7,7 +7,7 @@ use crate::{
     store::{ApproveOutcome, CreateConnectionInput},
 };
 
-use super::{row::*, SqliteStore};
+use super::{requests::close_conversation_tx, row::*, SqliteStore};
 
 impl SqliteStore {
     pub(super) async fn create_connection(
@@ -403,11 +403,7 @@ impl SqliteStore {
             )
             .map_err(db_err)?;
             if let Some(conv_id) = &rec.conversation_id {
-                tx.execute(
-                    "UPDATE conversations SET status = 'closed', updated_at = ?1 WHERE id = ?2",
-                    params![now, conv_id],
-                )
-                .map_err(db_err)?;
+                close_conversation_tx(&tx, conv_id, &now)?;
             }
             let updated = fetch_connection_tx(&tx, &rec.id)?
                 .ok_or_else(|| AppError::internal("connection disappeared"))?;
