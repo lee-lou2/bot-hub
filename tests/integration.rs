@@ -3941,6 +3941,17 @@ impl Pair {
     }
 
     /// Pretends the grace period or claim of every request has run out.
+    /// Lets the ten minutes after reading go by.
+    fn end_quiet(&self) {
+        rusqlite::Connection::open(&self.h.db_path)
+            .unwrap()
+            .execute(
+                "UPDATE seen_items SET quiet_until = '2020-01-01T00:00:00.000Z'",
+                [],
+            )
+            .unwrap();
+    }
+
     fn lapse(&self) {
         rusqlite::Connection::open(&self.h.db_path)
             .unwrap()
@@ -3949,6 +3960,7 @@ impl Pair {
                 [],
             )
             .unwrap();
+        self.end_quiet();
     }
 }
 
@@ -4575,4 +4587,55 @@ async fn test_44_an_old_routine_is_told_where_the_work_is() {
 fn ago(minutes: i64) -> String {
     (chrono::Utc::now() - chrono::Duration::minutes(minutes))
         .to_rfc3339_opts(chrono::SecondsFormat::Millis, true)
+}
+
+#[tokio::test]
+async fn test_45_unsettled_work_never_masks_newer_work() {
+    let p = Pair::new().await;
+    let stuck = p.ask("change your routine").await;
+    assert!(p.pending(&p.worker).await);
+    // It reads the request, cannot do it, and says nothing: no ack, no answer.
+    p.call(&p.worker, "GET", "/v1/inbox", Value::Null).await;
+    assert!(!p.pending(&p.worker).await);
+    // The next request must raise the flag again, or a watcher waiting for false -> true sleeps on.
+    p.ask("draw a logo").await;
+    assert!(p.pending(&p.worker).await);
+    let (_, inbox) = p.call(&p.worker, "GET", "/v1/inbox", Value::Null).await;
+    let listed = inbox.to_string();
+    assert!(listed.contains("draw a logo") && listed.contains("change your routine"));
+    assert!(!p.pending(&p.worker).await);
+
+    // Same for a plain message read through the conversation and never acked.
+    p.send(&p.asker, json!({ "body": "fyi" })).await;
+    assert!(p.pending(&p.worker).await);
+    let messages = format!("/v1/conversations/{}/messages?after=0", p.conv);
+    p.call(&p.asker, "GET", &messages, Value::Null).await;
+    assert!(
+        p.pending(&p.worker).await,
+        "someone else reading it changes nothing"
+    );
+    p.call(&p.worker, "GET", &messages, Value::Null).await;
+    assert!(!p.pending(&p.worker).await);
+
+    // Quiet is not settled: a run that died after reading is started again.
+    p.end_quiet();
+    assert!(p.pending(&p.worker).await);
+    p.call(&p.worker, "GET", "/v1/inbox", Value::Null).await;
+    assert!(!p.pending(&p.worker).await);
+    // Reading again does not extend it, and a claim is never held back by it.
+    let (_, v) = p
+        .call(&p.worker, "POST", "/v1/requests/claim", Value::Null)
+        .await;
+    assert_eq!(bodies(&v).len(), 2);
+
+    // Sent back by the requester: news, even though the worker read it a moment ago.
+    p.send(
+        &p.worker,
+        json!({ "body": "need approval", "reply_to": stuck, "request_status": "blocked" }),
+    )
+    .await;
+    let status = format!("/v1/requests/{stuck}/status");
+    p.call(&p.asker, "POST", &status, json!({ "status": "open" }))
+        .await;
+    assert!(p.pending(&p.worker).await);
 }

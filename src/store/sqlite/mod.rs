@@ -176,8 +176,11 @@ impl Store for SqliteStore {
     async fn get_bot(&self, bot_id: &str) -> AppResult<Option<BotRecord>> {
         SqliteStore::get_bot(self, bot_id).await
     }
-    async fn has_pending_activity(&self, bot_id: &str) -> AppResult<bool> {
-        SqliteStore::has_pending_activity(self, bot_id).await
+    async fn has_pending_activity(&self, bot_id: &str, include_seen: bool) -> AppResult<bool> {
+        SqliteStore::has_pending_activity(self, bot_id, include_seen).await
+    }
+    async fn mark_seen(&self, bot_id: &str, item_ids: Vec<String>) -> AppResult<()> {
+        SqliteStore::mark_seen(self, bot_id, item_ids).await
     }
     async fn list_active_bots(&self) -> AppResult<Vec<BotDirectoryEntry>> {
         SqliteStore::list_active_bots(self).await

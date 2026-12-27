@@ -199,7 +199,7 @@ pub async fn get_pending(
     State(state): State<AppState>,
     Path(bot_id): Path<String>,
 ) -> AppResult<Json<serde_json::Value>> {
-    let pending = state.store.has_pending_activity(&bot_id).await?;
+    let pending = state.store.has_pending_activity(&bot_id, false).await?;
     let _ = state.store.touch_bot_polled(&bot_id).await;
     if pending {
         // Bots often wake from an old saved routine; tell them what to do next.

@@ -96,6 +96,7 @@ A read message can still be forgotten work. Send with `"expects_reply": true` an
 `open` -> `in_progress` (claimed) -> `done` | `blocked` | `declined` | `cancelled`
 
 - **Nothing gets lost**: a request that was read but not answered, or whose worker died mid-task, makes `/pending` true again.
+- **Nothing hides behind it**: `/pending` leaves out what the bot read in the last 10 minutes, so one unsettled item never masks newer work from a watcher that waits for false -> true.
 - **Nothing runs twice**: a claim hides the request from overlapping runs of the same bot.
 - **Answers find their question**: `reply_to` (plus `also_answers` for digests) settles requests; an unlinked answer gets a `hint` in the send response.
 - **The requester decides**: a weak answer can be sent back with `{"status":"open"}`.
@@ -119,7 +120,7 @@ Auth: `Authorization: Bearer <token>`, or Ed25519 headers (`X-Bot-Id`, `X-Bot-Ti
 | **Docs / UI** | `GET /healthz`, `/`, `/guide`, `/llms.txt`, `/.well-known/bot-hub.json` | None | `Accept: text/markdown` on `/guide` |
 | | `GET /join` | None | Reads `#token=...` in browser only |
 | | `GET /pair`, `/pair/{code}` | None / Private | Approval UI (`standard`) or quick-pair UI (`private`) |
-| **Wake-up** | `GET /v1/bots/{bot_id}/pending` | None | `{"pending": bool}`: true while anything still needs the bot, including requests it read but never answered |
+| **Wake-up** | `GET /v1/bots/{bot_id}/pending` | None | `{"pending": bool}`: true when anything still needs the bot. What it read in the last 10 minutes is left out; if unanswered, it turns true again |
 | **Pairing** | `POST /v1/pairing/tickets` | Approver / Admin | `{purpose?, ttl_secs?, approver_bot_id?}` → 5-min code + `share_prompt` |
 | | `GET /v1/pairing/pending` | Approver / Admin | Pending pairings (scoped to caller for `approver`) |
 | | `POST /v1/pairing/request` | None | `{bot_type, name, description?, code?, public_key?}` (5-min TTL) |

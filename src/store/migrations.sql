@@ -255,5 +255,13 @@ CREATE TABLE IF NOT EXISTS upload_sessions (
     updated_at TEXT NOT NULL
 );
 
+-- What a bot has read but not settled. `/pending` leaves it out until `quiet_until`.
+CREATE TABLE IF NOT EXISTS seen_items (
+    bot_id TEXT NOT NULL,
+    item_id TEXT NOT NULL,
+    quiet_until TEXT NOT NULL,
+    PRIMARY KEY (bot_id, item_id)
+) WITHOUT ROWID;
+
 CREATE INDEX IF NOT EXISTS idx_upload_sessions_conv ON upload_sessions(conversation_id);
 CREATE INDEX IF NOT EXISTS idx_upload_sessions_status_expires ON upload_sessions(status, expires_at);

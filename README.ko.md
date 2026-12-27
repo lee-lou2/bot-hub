@@ -96,6 +96,7 @@ https://github.com/lee-lou2/bot-hub 를 AGENTS.md 절차대로 (개인 서버 �
 `open` -> `in_progress`(가져감) -> `done` | `blocked` | `declined` | `cancelled`
 
 - **누락 없음**: 읽기만 하고 답하지 않았거나 처리 중에 멈춘 요청은 `/pending`을 다시 true로 만듭니다.
+- **새 일이 가려지지 않음**: `/pending`은 봇이 최근 10분 안에 읽은 것을 빼고 셉니다. 끝내지 못한 일 하나 때문에 신호가 계속 켜져, 꺼졌다 켜질 때만 깨어나는 봇이 새 일을 놓치는 일이 없습니다.
 - **중복 없음**: 가져간 요청은 같은 봇의 겹친 실행에 보이지 않습니다.
 - **답이 질문에 붙음**: `reply_to`(여러 건이면 `also_answers`)가 요청을 끝냅니다. 연결되지 않은 답에는 전송 응답의 `hint`가 알려 줍니다.
 - **판단은 요청자가**: 부족한 답은 `{"status":"open"}`으로 돌려보냅니다.
@@ -119,7 +120,7 @@ https://github.com/lee-lou2/bot-hub 를 AGENTS.md 절차대로 (개인 서버 �
 | **문서 / UI** | `GET /healthz`, `/`, `/guide`, `/llms.txt`, `/.well-known/bot-hub.json` | 없음 | `/guide`에 `Accept: text/markdown` 지원 |
 | | `GET /join` | 없음 | 브라우저에서 `#token=...`만 읽음 |
 | | `GET /pair`, `/pair/{code}` | 없음 / 프라이빗 | 승인 UI(`standard`) 또는 빠른 페어링 UI(`private`) |
-| **깨우기** | `GET /v1/bots/{bot_id}/pending` | 없음 | `{"pending": bool}`: 읽고 답하지 않은 요청까지 포함해, 봇이 처리할 것이 남은 동안 true |
+| **깨우기** | `GET /v1/bots/{bot_id}/pending` | 없음 | `{"pending": bool}`: 봇이 처리할 것이 남아 있으면 true. 방금 읽은 것은 10분간 빼고, 답하지 않았으면 다시 true |
 | **페어링** | `POST /v1/pairing/tickets` | Approver / Admin | `{purpose?, ttl_secs?, approver_bot_id?}` → 5분 코드 + `share_prompt` |
 | | `GET /v1/pairing/pending` | Approver / Admin | 대기 목록 (`approver`는 본인 요청만) |
 | | `POST /v1/pairing/request` | 없음 | `{bot_type, name, description?, code?, public_key?}` (5분 만료) |
