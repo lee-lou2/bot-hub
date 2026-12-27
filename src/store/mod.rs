@@ -162,6 +162,7 @@ pub struct InsertMessageInput {
     pub ciphertext: String,
     pub aad_version: i64,
     pub attachment_ids: Vec<String>,
+    pub options_hash: String,
     /// Track this message as a request the other member must answer.
     pub expects_reply: bool,
     pub due_at: Option<String>,

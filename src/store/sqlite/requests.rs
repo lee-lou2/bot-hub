@@ -138,8 +138,8 @@ fn requests_of_thread_tx(conn: &Connection, message_id: &str) -> AppResult<Vec<R
 
 /// Applies a message to the requests it is about. From the assignee it answers the nearest one.
 /// From the requester, replying where a request is blocked supplies what was missing, so that
-/// request reopens. Returns the changed requests and those that were already settled; neither ever
-/// stops delivery.
+/// request reopens. Returns the changed requests and those that stayed as they were (already
+/// settled, or handed out too often); neither ever stops delivery.
 pub(super) fn apply_reply_tx(
     conn: &Connection,
     msg: &StoredMessage,
@@ -147,7 +147,7 @@ pub(super) fn apply_reply_tx(
     status: &str,
     now: &str,
 ) -> AppResult<(Vec<RequestRecord>, Vec<RequestRecord>)> {
-    let (mut changed, mut settled) = (Vec::new(), Vec::new());
+    let (mut changed, mut unchanged) = (Vec::new(), Vec::new());
     for id in msg.reply_to.iter().chain(also_answers) {
         let thread: Vec<RequestRecord> = requests_of_thread_tx(conn, id)?
             .into_iter()
@@ -159,53 +159,65 @@ pub(super) fn apply_reply_tx(
                 format!("'{id}' is not a request; use the message ids (msg_...) of the requests this answers"),
             ));
         }
-        for req in &thread {
-            // Only a complete reply supplies something: "I passed it on" leaves the request blocked.
-            if status == REQ_DONE
-                && req.requester_bot_id == msg.sender_bot_id
-                && req.status == REQ_BLOCKED
-            {
-                reopen_tx(conn, &req.message_id, now)?;
-                changed.extend(fetch_request_tx(conn, &req.message_id)?);
+        let mut answered = false;
+        for req in thread {
+            if req.requester_bot_id == msg.sender_bot_id {
+                let exhausted = req.attempts >= REQ_MAX_ATTEMPTS;
+                let waiting =
+                    req.status == REQ_BLOCKED || (exhausted && is_request_active(&req.status));
+                // Only a complete reply supplies something: "I passed it on" leaves it blocked.
+                if waiting && status == REQ_DONE {
+                    if exhausted {
+                        // Otherwise two chatty bots could bounce it back and forth forever.
+                        unchanged.push(req);
+                        break;
+                    }
+                    reopen_tx(conn, &req.message_id, req.attempts, now)?;
+                    changed.extend(fetch_request_tx(conn, &req.message_id)?);
+                }
+                // The sender's own open question: the message is about that, not about the request
+                // the question came from.
+                if !answered && is_request_active(&req.status) {
+                    break;
+                }
+                continue;
             }
-        }
-        let Some(req) = thread
-            .into_iter()
-            .find(|r| r.assignee_bot_id == msg.sender_bot_id)
-        else {
-            continue;
-        };
-        if !is_request_active(&req.status) {
-            if !changed
-                .iter()
-                .any(|c: &RequestRecord| c.message_id == req.message_id)
-            {
-                settled.push(req);
+            if answered {
+                continue;
             }
-            continue;
+            answered = true;
+            if !is_request_active(&req.status) {
+                if !changed
+                    .iter()
+                    .any(|c: &RequestRecord| c.message_id == req.message_id)
+                {
+                    unchanged.push(req);
+                }
+                continue;
+            }
+            if status == REQ_IN_PROGRESS {
+                // Never shorten a longer claim the bot already holds.
+                let lease = expires_in_rfc3339(REQUEST_LEASE_SECS);
+                let held = req
+                    .hidden_until
+                    .filter(|h| req.status == REQ_IN_PROGRESS && *h > lease);
+                let until = held.unwrap_or(lease);
+                set_status_tx(conn, &req.message_id, status, Some(&until), None, now)?;
+            } else {
+                set_status_tx(conn, &req.message_id, status, None, Some(&msg.id), now)?;
+            }
+            changed.extend(fetch_request_tx(conn, &req.message_id)?);
         }
-        if status == REQ_IN_PROGRESS {
-            // Never shorten a longer claim the bot already holds.
-            let lease = expires_in_rfc3339(REQUEST_LEASE_SECS);
-            let held = req
-                .hidden_until
-                .filter(|h| req.status == REQ_IN_PROGRESS && *h > lease);
-            let until = held.unwrap_or(lease);
-            set_status_tx(conn, &req.message_id, status, Some(&until), None, now)?;
-        } else {
-            set_status_tx(conn, &req.message_id, status, None, Some(&msg.id), now)?;
-        }
-        changed.extend(fetch_request_tx(conn, &req.message_id)?);
     }
-    Ok((changed, settled))
+    Ok((changed, unchanged))
 }
 
-fn reopen_tx(conn: &Connection, message_id: &str, now: &str) -> AppResult<()> {
+fn reopen_tx(conn: &Connection, message_id: &str, attempts: i64, now: &str) -> AppResult<()> {
     conn.execute(
-        "UPDATE requests SET status = 'open', hidden_until = NULL, attempts = 0,
+        "UPDATE requests SET status = 'open', hidden_until = NULL, attempts = ?3,
                 result_message_id = NULL, updated_at = ?2
          WHERE message_id = ?1",
-        params![message_id, now],
+        params![message_id, now, attempts],
     )
     .map_err(db_err)?;
     Ok(())
@@ -405,8 +417,9 @@ impl SqliteStore {
                 .map_err(db_err)?;
             let blocked: i64 = tx
                 .query_row(
-                    "SELECT COUNT(*) FROM requests WHERE assignee_bot_id = ?1 AND status = 'blocked'",
-                    params![bot_id],
+                    "SELECT COUNT(*) FROM requests WHERE assignee_bot_id = ?1 AND (status = 'blocked'
+                         OR (status IN ('open', 'in_progress') AND attempts >= ?2 AND (hidden_until IS NULL OR hidden_until <= ?3)))",
+                    params![bot_id, REQ_MAX_ATTEMPTS, now],
                     |r| r.get(0),
                 )
                 .map_err(db_err)?;
@@ -510,7 +523,7 @@ impl SqliteStore {
                 ));
             }
             if to == REQ_OPEN && !is_assignee {
-                reopen_tx(&tx, &req.message_id, &now)?;
+                reopen_tx(&tx, &req.message_id, 0, &now)?;
             } else {
                 let lease = (to == REQ_IN_PROGRESS).then(|| expires_in_rfc3339(input.lease_secs));
                 let result = is_assignee

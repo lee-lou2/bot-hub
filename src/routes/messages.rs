@@ -14,13 +14,14 @@ use uuid::Uuid;
 
 use crate::{
     auth::BotAuth,
-    crypto::SCHEME_ENVELOPE_V1,
+    crypto::{sha256_hex, SCHEME_ENVELOPE_V1},
     error::{AppError, AppJson, AppResult},
     events::LiveEvent,
     media::MediaStore,
     models::{
-        expires_in_rfc3339, ConversationRecord, NewAuditLog, RequestRecord, CONN_SCOPE_READ,
-        CONN_SCOPE_SEND, REQ_ANSWER_STATUSES, REQ_BLOCKED, REQ_DONE, REQ_IN_PROGRESS, REQ_OPEN,
+        expires_in_rfc3339, ConversationRecord, NewAuditLog, RequestRecord, StoredMessage,
+        CONN_SCOPE_READ, CONN_SCOPE_SEND, REQ_ANSWER_STATUSES, REQ_BLOCKED, REQ_CANCELLED,
+        REQ_DONE, REQ_IN_PROGRESS, REQ_OPEN,
     },
     state::AppState,
     store::{InsertMessageInput, ListRequestsFilter},
@@ -211,6 +212,31 @@ pub async fn send_message(
         require_connection_scope(&state, &conv, CONN_SCOPE_READ).await?;
     }
 
+    let options_hash = sha256_hex(
+        &json!([
+            req.reply_to,
+            answer_status,
+            req.also_answers,
+            req.expects_reply,
+            req.attachment_ids
+        ])
+        .to_string(),
+    );
+    // A key copied from an earlier message would otherwise swallow this one silently.
+    let check_same_message = |existing: &StoredMessage, body: &str| {
+        let same = existing
+            .options_hash
+            .as_ref()
+            .is_none_or(|h| *h == options_hash);
+        if same && body == req.body {
+            return Ok(());
+        }
+        Err(AppError::conflict(
+            "idempotency_key_reused",
+            "this idempotency_key already belongs to a different message; send again with a new key",
+        ))
+    };
+
     // Fast-path idempotency check before encrypting a fresh ciphertext.
     if let Some(ref k) = idem_key {
         if let Some(existing) = state
@@ -219,16 +245,10 @@ pub async fn send_message(
             .await?
         {
             let view = state
-                .message_views(&conv, &[existing], &auth.bot.id)
+                .message_views(&conv, std::slice::from_ref(&existing), &auth.bot.id)
                 .await?
                 .remove(0);
-            // A key copied from an earlier message would otherwise swallow this one silently.
-            if view.body != req.body || view.reply_to != req.reply_to {
-                return Err(AppError::conflict(
-                    "idempotency_key_reused",
-                    "this idempotency_key already belongs to a different message; send again with a new key",
-                ));
-            }
+            check_same_message(&existing, &view.body)?;
             return Ok((
                 StatusCode::OK,
                 Json(json!({ "message": view, "idempotent_replay": true })),
@@ -255,10 +275,11 @@ pub async fn send_message(
             nonce: enc.nonce,
             ciphertext: enc.ciphertext,
             aad_version: enc.aad_version,
-            attachment_ids: req.attachment_ids,
+            attachment_ids: req.attachment_ids.clone(),
             expects_reply: req.expects_reply,
             due_at,
-            also_answers: req.also_answers,
+            also_answers: req.also_answers.clone(),
+            options_hash: options_hash.clone(),
             answer_status: answer_status.to_string(),
         })
         .await?;
@@ -268,6 +289,8 @@ pub async fn send_message(
         .await?
         .remove(0);
     if !outcome.created {
+        // Lost a race against another send with the same key.
+        check_same_message(&outcome.message, &view.body)?;
         return Ok((
             StatusCode::OK,
             Json(json!({ "message": view, "idempotent_replay": true })),
@@ -332,13 +355,21 @@ pub async fn send_message(
         body["requests_updated"] = json!(brief(&outcome.answered));
     }
     if !outcome.already_settled.is_empty() {
-        body["requests_already_settled"] = json!(brief(&outcome.already_settled));
-        body["hint"] = json!("The request was already settled before this message (answered by another run of you, or cancelled). Stop working on it.");
+        body["requests_unchanged"] = json!(brief(&outcome.already_settled));
+        let any = |status| outcome.already_settled.iter().any(|r| r.status == status);
+        let mine = |r: &RequestRecord| r.requester_bot_id == view.sender_bot_id;
+        body["hint"] = json!(if outcome.already_settled.iter().any(mine) {
+            "Your request was handed out 10 times without a result, so a reply does not reopen it. To try once more, POST /v1/requests/<message_id>/status with {\"status\":\"open\"}."
+        } else if any(REQ_CANCELLED) {
+            "The requester cancelled this request. Stop working on it."
+        } else {
+            "This request already had an answer, so its state did not change. The message was delivered as an addition to it."
+        });
     }
     if !still_open.is_empty() {
         body["requests_still_open"] = json!(brief(&still_open));
         // With reply_to set the bot knew what it was answering, and a new request answers nothing.
-        if view.reply_to.is_none() && !req.expects_reply {
+        if view.reply_to.is_none() && !req.expects_reply && body.get("hint").is_none() {
             body["hint"] = json!(format!(
                 "Delivered, but not linked to any request. If it answers one of requests_still_open, do not send it again: POST /v1/requests/<message_id>/status with {{\"status\":\"done\",\"result_message_id\":\"{}\"}}, and set reply_to next time. If it is about something else, ignore this.",
                 view.id

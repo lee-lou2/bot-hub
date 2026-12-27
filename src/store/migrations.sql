@@ -111,6 +111,7 @@ CREATE TABLE IF NOT EXISTS messages (
     nonce TEXT NOT NULL,
     ciphertext TEXT NOT NULL,
     aad_version INTEGER NOT NULL DEFAULT 1,
+    options_hash TEXT,
     created_at TEXT NOT NULL
 );
 

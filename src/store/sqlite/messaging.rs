@@ -297,8 +297,8 @@ impl SqliteStore {
             }
             let now = now_rfc3339();
             tx.execute(
-                "INSERT INTO messages (id, conversation_id, sender_bot_id, reply_to, idempotency_key, encryption_scheme, key_id, nonce, ciphertext, aad_version, created_at)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
+                "INSERT INTO messages (id, conversation_id, sender_bot_id, reply_to, idempotency_key, encryption_scheme, key_id, nonce, ciphertext, aad_version, created_at, options_hash)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)",
                 params![
                     input.id,
                     input.conversation_id,
@@ -310,7 +310,8 @@ impl SqliteStore {
                     input.nonce,
                     input.ciphertext,
                     input.aad_version,
-                    now
+                    now,
+                    input.options_hash
                 ],
             )
             .map_err(db_err)?;

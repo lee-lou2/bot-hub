@@ -140,6 +140,7 @@ pub(super) fn row_message(row: &Row<'_>) -> rusqlite::Result<StoredMessage> {
         ciphertext: row.get(9)?,
         aad_version: row.get(10)?,
         created_at: row.get(11)?,
+        options_hash: row.get(12)?,
     })
 }
 
@@ -200,7 +201,7 @@ pub(super) const SELECT_BOT: &str = "SELECT id, bot_type, name, description, pub
 pub(super) const SELECT_PAIRING: &str = "SELECT id, user_code, secret_hash, bot_type, name, description, public_key, approver_bot_id, ticket_id, status, trust_level, scopes, approved_bot_id, connection_id, conversation_id, expires_at, resolved_at, resolved_by, created_at FROM pairing_requests";
 pub(super) const SELECT_CONNECTION: &str = "SELECT id, bot_a_id, bot_b_id, requested_by_type, requested_by_id, purpose, scopes, trust_level, status, approved_a_at, approved_b_at, conversation_id, expires_at, resolved_at, resolved_by, created_at, updated_at FROM connections";
 pub(super) const SELECT_CONVERSATION: &str = "SELECT id, kind, connection_id, title, status, encryption_scheme, kek_id, wrapped_dek, dek_nonce, created_at, updated_at FROM conversations";
-pub(super) const SELECT_MESSAGE: &str = "SELECT seq, id, conversation_id, sender_bot_id, reply_to, idempotency_key, encryption_scheme, key_id, nonce, ciphertext, aad_version, created_at FROM messages";
+pub(super) const SELECT_MESSAGE: &str = "SELECT seq, id, conversation_id, sender_bot_id, reply_to, idempotency_key, encryption_scheme, key_id, nonce, ciphertext, aad_version, created_at, options_hash FROM messages";
 pub(super) const SELECT_ATTACHMENT: &str = "SELECT seq, id, conversation_id, uploader_bot_id, message_id, kind, detected_content_type, size_bytes, encrypted_size_bytes, chunk_size, chunk_count, sha256, encryption_scheme, key_id, wrapped_fek, fek_nonce, nonce_prefix, meta_nonce, meta_ciphertext, aad_version, status, expires_at, created_at FROM attachments";
 pub(super) const SELECT_UPLOAD_SESSION: &str = "SELECT id, attachment_id, conversation_id, uploader_bot_id, total_size, part_size, total_parts, received_parts, expected_sha256, wrapped_fek, fek_nonce, nonce_prefix, meta_nonce, meta_ciphertext, status, expires_at, created_at, updated_at FROM upload_sessions";
 

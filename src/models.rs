@@ -377,6 +377,8 @@ pub struct StoredMessage {
     pub ciphertext: String,
     pub aad_version: i64,
     pub created_at: String,
+    /// Fingerprint of everything sent with the body, to tell a retry from a different message.
+    pub options_hash: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

@@ -4407,7 +4407,7 @@ async fn test_40_the_thread_of_a_request_keeps_it_together() {
     let late = p
         .send(&p.worker, json!({ "body": "posted again", "reply_to": id }))
         .await;
-    assert_eq!(late["requests_already_settled"][0]["status"], "done");
+    assert_eq!(late["requests_unchanged"][0]["status"], "done");
     assert_eq!(p.status(&id).await["result_message_id"], v["message"]["id"]);
 }
 
@@ -4428,6 +4428,15 @@ async fn test_41_hopeless_requests_stop_waking_the_bot() {
         "blocked",
         "the requester can see it is stuck"
     );
+    let (_, v) = p
+        .call(&p.worker, "POST", "/v1/requests/claim", Value::Null)
+        .await;
+    assert_eq!((bodies(&v).len(), &v["blocked"]), (0, &json!(1)));
+    // A reply alone does not restart it, or two chatty bots could bounce it forever. Saying so does.
+    let v = p
+        .send(&p.asker, json!({ "body": "please?", "reply_to": id }))
+        .await;
+    assert!(v["hint"].as_str().unwrap().contains("open"));
     let status = format!("/v1/requests/{id}/status");
     let (code, _) = p
         .call(&p.asker, "POST", &status, json!({ "status": "open" }))
@@ -4456,6 +4465,25 @@ async fn test_42_a_reused_idempotency_key_never_swallows_an_answer() {
         (409, &json!("idempotency_key_reused"))
     );
     assert_eq!(p.status(&b).await["status"], "open");
+
+    // The same words with a different outcome are a different message too.
+    let step = |status: &str| json!({ "body": "report", "reply_to": b, "request_status": status, "idempotency_key": "k" });
+    p.send(&p.worker, step("in_progress")).await;
+    assert_eq!(p.call(&p.worker, "POST", &path, step("done")).await.0, 409);
+
+    // Racing sends with one key: one is stored, the other is told, never dropped quietly.
+    let race = |body: &str| {
+        p.call(
+            &p.worker,
+            "POST",
+            &path,
+            json!({ "body": body, "idempotency_key": "race" }),
+        )
+    };
+    let (x, y) = tokio::join!(race("x"), race("y"));
+    let mut codes = [x.0, y.0];
+    codes.sort();
+    assert_eq!(codes, [201, 409]);
 }
 
 #[tokio::test]
@@ -4475,6 +4503,21 @@ async fn test_43_asking_back_keeps_the_original_request_alive() {
         .call(&p.worker, "POST", "/v1/requests/claim", Value::Null)
         .await;
     assert_eq!((bodies(&v).len(), &v["blocked"]), (0, &json!(1)));
+
+    // The asker passes the question on. Whatever the worker says to that is about its question; it
+    // must not close the request the question came from.
+    let passed_on = p
+        .send(
+            &p.asker,
+            json!({ "body": "asked my owner", "reply_to": question["message"]["id"], "request_status": "blocked" }),
+        )
+        .await;
+    p.send(
+        &p.worker,
+        json!({ "body": "ok, waiting", "reply_to": passed_on["message"]["id"] }),
+    )
+    .await;
+    assert_eq!(p.status(&id).await["status"], "blocked");
 
     // One answer settles the question and hands the original back.
     let v = p
@@ -4501,5 +4544,17 @@ async fn test_43_asking_back_keeps_the_original_request_alive() {
         .call(&p.worker, "POST", "/v1/requests/claim", Value::Null)
         .await;
     assert_eq!(bodies(&v), ["draw a logo"]);
-    assert_eq!(v["requests"][0]["earlier"][1]["body"], "green");
+    assert_eq!(v["requests"][0]["earlier"][3]["body"], "green");
+}
+
+#[tokio::test]
+async fn test_44_an_old_routine_is_told_where_the_work_is() {
+    let p = Pair::new().await;
+    p.call(&p.worker, "POST", "/v1/requests/claim", Value::Null)
+        .await;
+    p.ask("new work").await;
+    // The bot claims now, so its inbox no longer lists requests; an empty answer must say why.
+    let (_, v) = p.call(&p.worker, "GET", "/v1/inbox", Value::Null).await;
+    assert!(!v.to_string().contains("new work"));
+    assert!(v["hint"].as_str().unwrap().contains("/v1/requests/claim"));
 }

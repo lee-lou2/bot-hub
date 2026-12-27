@@ -85,6 +85,7 @@ impl SqliteStore {
             ensure_column(&tx, "bots", "last_seen_at", "TEXT")?;
             ensure_column(&tx, "bots", "last_polled_at", "TEXT")?;
             ensure_column(&tx, "bots", "last_claim_at", "TEXT")?;
+            ensure_column(&tx, "messages", "options_hash", "TEXT")?;
             ensure_column(&tx, "pairing_requests", "approver_bot_id", "TEXT")?;
             ensure_column(&tx, "pairing_requests", "ticket_id", "TEXT")?;
             ensure_column(&tx, "pairing_requests", "scopes", "TEXT")?;
