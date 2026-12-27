@@ -1,17 +1,42 @@
 use std::collections::HashSet;
 
-use rusqlite::{params, Connection, OptionalExtension, TransactionBehavior};
+use rusqlite::{params, Connection, OptionalExtension, Row, TransactionBehavior};
 
 use crate::{
     error::{AppError, AppResult},
     models::{
-        is_expired, now_rfc3339, ConversationRecord, ConversationView, InboxEventRecord,
-        StoredAttachment, StoredMessage, ATT_STATUS_ATTACHED, ATT_STATUS_UPLOADED,
+        expires_in_rfc3339, is_expired, now_rfc3339, ConversationRecord, ConversationView,
+        InboxEventRecord, StoredAttachment, StoredMessage, ATT_STATUS_ATTACHED,
+        ATT_STATUS_UPLOADED,
     },
     store::{InsertMessageInput, InsertMessageOutcome},
 };
 
-use super::{row::*, SqliteStore};
+use super::{
+    requests::{answer_requests_tx, defer_read_requests_tx, insert_request_tx, READY},
+    row::*,
+    SqliteStore,
+};
+
+/// Unread messages that are not tracked requests (those follow their own status). `?1` is the reader.
+pub(super) const UNREAD_UNTRACKED: &str = "SELECT m.id
+    FROM conversation_members cm
+    JOIN messages m ON m.conversation_id = cm.conversation_id AND m.seq > cm.last_read_seq
+    WHERE cm.bot_id = ?1 AND cm.left_at IS NULL AND m.sender_bot_id != ?1
+      AND NOT EXISTS (SELECT 1 FROM requests r WHERE r.message_id = m.id)";
+
+fn row_inbox_event(row: &Row<'_>) -> rusqlite::Result<InboxEventRecord> {
+    let payload_raw: String = row.get(5)?;
+    Ok(InboxEventRecord {
+        seq: row.get(0)?,
+        recipient_bot_id: row.get(1)?,
+        event_type: row.get(2)?,
+        resource_id: row.get(3)?,
+        conversation_id: row.get(4)?,
+        payload: serde_json::from_str(&payload_raw).unwrap_or_else(|_| serde_json::json!({})),
+        created_at: row.get(6)?,
+    })
+}
 
 fn fetch_message_attachments_tx(
     conn: &Connection,
@@ -172,6 +197,7 @@ impl SqliteStore {
                     "not a member of this conversation",
                 ));
             }
+            defer_read_requests_tx(&tx, &conv_id, &bot_id, clamped)?;
             let current: i64 = tx
                 .query_row(
                     "SELECT last_read_seq FROM conversation_members WHERE conversation_id = ?1 AND bot_id = ?2",
@@ -230,6 +256,7 @@ impl SqliteStore {
                         message: existing,
                         attachments,
                         created: false,
+                        answered: Vec::new(),
                     });
                 }
             }
@@ -358,11 +385,49 @@ impl SqliteStore {
                     row_message,
                 )
                 .map_err(db_err)?;
+            if input.expects_reply {
+                insert_request_tx(
+                    &tx,
+                    &msg.id,
+                    msg.seq,
+                    &msg.conversation_id,
+                    &msg.sender_bot_id,
+                    input.due_at.as_deref(),
+                    &now,
+                )?;
+            }
+            let answered = answer_requests_tx(
+                &tx,
+                &msg.conversation_id,
+                &msg.sender_bot_id,
+                &input.answers,
+                &input.answer_status,
+                &msg.id,
+                &now,
+            )?;
+            // Same transaction as the message, so a stored message can never lack its inbox event.
+            // Metadata only: no plaintext or filenames in inbox_events.
+            let payload = serde_json::json!({
+                "message_id": msg.id,
+                "message_seq": msg.seq,
+                "sender_bot_id": msg.sender_bot_id,
+                "reply_to": msg.reply_to,
+                "attachment_count": attachments.len(),
+                "expects_reply": input.expects_reply,
+            });
+            tx.execute(
+                "INSERT INTO inbox_events (recipient_bot_id, event_type, resource_id, conversation_id, payload, created_at)
+                 SELECT bot_id, 'message.created', ?1, conversation_id, ?2, ?3 FROM conversation_members
+                 WHERE conversation_id = ?4 AND bot_id != ?5 AND left_at IS NULL",
+                params![msg.id, payload.to_string(), now, msg.conversation_id, msg.sender_bot_id],
+            )
+            .map_err(db_err)?;
             tx.commit().map_err(db_err)?;
             Ok(InsertMessageOutcome {
                 message: msg,
                 attachments,
                 created: true,
+                answered,
             })
         })
         .await
@@ -386,6 +451,29 @@ impl SqliteStore {
                 .map_err(db_err)?
                 .collect::<Result<Vec<_>, _>>()
                 .map_err(db_err)?;
+            Ok(rows)
+        })
+        .await
+    }
+
+    pub(super) async fn list_latest_messages(
+        &self,
+        conv_id: &str,
+        limit: i64,
+    ) -> AppResult<Vec<StoredMessage>> {
+        let conv_id = conv_id.to_string();
+        self.with_conn(move |conn| {
+            let mut stmt = conn
+                .prepare(&format!(
+                    "{SELECT_MESSAGE} WHERE conversation_id = ?1 ORDER BY seq DESC LIMIT ?2"
+                ))
+                .map_err(db_err)?;
+            let mut rows = stmt
+                .query_map(params![conv_id, limit], row_message)
+                .map_err(db_err)?
+                .collect::<Result<Vec<_>, _>>()
+                .map_err(db_err)?;
+            rows.reverse();
             Ok(rows)
         })
         .await
@@ -450,20 +538,41 @@ impl SqliteStore {
                 )
                 .map_err(db_err)?;
             let rows = stmt
-                .query_map(params![recipient, after_seq, limit], |row| {
-                    let payload_raw: String = row.get(5)?;
-                    let payload = serde_json::from_str(&payload_raw)
-                        .unwrap_or_else(|_| serde_json::json!({}));
-                    Ok(InboxEventRecord {
-                        seq: row.get(0)?,
-                        recipient_bot_id: row.get(1)?,
-                        event_type: row.get(2)?,
-                        resource_id: row.get(3)?,
-                        conversation_id: row.get(4)?,
-                        payload,
-                        created_at: row.get(6)?,
-                    })
-                })
+                .query_map(params![recipient, after_seq, limit], row_inbox_event)
+                .map_err(db_err)?
+                .collect::<Result<Vec<_>, _>>()
+                .map_err(db_err)?;
+            Ok(rows)
+        })
+        .await
+    }
+
+    pub(super) async fn list_waiting_inbox_events(
+        &self,
+        recipient_bot_id: &str,
+        limit: i64,
+    ) -> AppResult<Vec<InboxEventRecord>> {
+        let recipient = recipient_bot_id.to_string();
+        self.with_conn(move |conn| {
+            // Mirrors `has_pending_activity`: whatever raises `/pending` must show up here.
+            let mut stmt = conn
+                .prepare(&format!(
+                    "SELECT e.seq, e.recipient_bot_id, e.event_type, e.resource_id, e.conversation_id, e.payload, e.created_at
+                     FROM inbox_events e
+                     WHERE e.recipient_bot_id = ?1 AND (
+                       (e.event_type != 'message.created' AND e.created_at > ?3)
+                       OR e.resource_id IN (SELECT message_id FROM requests WHERE assignee_bot_id = ?1 AND {READY})
+                       OR e.resource_id IN ({UNREAD_UNTRACKED})
+                     )
+                     ORDER BY e.seq ASC
+                     LIMIT ?4"
+                ))
+                .map_err(db_err)?;
+            let rows = stmt
+                .query_map(
+                    params![recipient, now_rfc3339(), expires_in_rfc3339(-86_400), limit],
+                    row_inbox_event,
+                )
                 .map_err(db_err)?
                 .collect::<Result<Vec<_>, _>>()
                 .map_err(db_err)?;

@@ -3,8 +3,8 @@ use rusqlite::{params, OptionalExtension, TransactionBehavior};
 use crate::{
     error::{AppError, AppResult},
     models::{
-        canonical_pair, is_expired, now_rfc3339, ApiKeyMeta, AuthenticatedKey, BotDirectoryEntry,
-        BotRecord, InviteRecord, TRUST_STRICT,
+        canonical_pair, expires_in_rfc3339, is_expired, now_rfc3339, ApiKeyMeta, AuthenticatedKey,
+        BotDirectoryEntry, BotRecord, InviteRecord, TRUST_STRICT,
     },
     store::{
         CreateApiKeyInput, CreateInviteInput, DisableBotOutcome, RegisterBotDirectInput,
@@ -12,7 +12,12 @@ use crate::{
     },
 };
 
-use super::{row::*, SqliteStore};
+use super::{
+    messaging::UNREAD_UNTRACKED,
+    requests::{close_conversation_tx, READY},
+    row::*,
+    SqliteStore,
+};
 
 impl SqliteStore {
     pub(super) async fn create_invite(&self, input: CreateInviteInput) -> AppResult<InviteRecord> {
@@ -393,22 +398,17 @@ impl SqliteStore {
                 return Ok(true);
             }
 
-            let unread_msg: i64 = conn
+            let waiting: bool = conn
                 .query_row(
-                    "SELECT EXISTS(
-                        SELECT 1
-                        FROM conversation_members cm
-                        JOIN messages m ON m.conversation_id = cm.conversation_id
-                        WHERE cm.bot_id = ?1
-                          AND cm.left_at IS NULL
-                          AND m.sender_bot_id != ?1
-                          AND m.seq > cm.last_read_seq
-                    )",
-                    params![bot_id],
+                    &format!(
+                        "SELECT EXISTS(SELECT 1 FROM requests WHERE assignee_bot_id = ?1 AND {READY})
+                             OR EXISTS({UNREAD_UNTRACKED})"
+                    ),
+                    params![bot_id, now],
                     |r| r.get(0),
                 )
                 .map_err(db_err)?;
-            Ok(unread_msg != 0)
+            Ok(waiting)
         })
         .await
     }
@@ -416,7 +416,7 @@ impl SqliteStore {
     pub(super) async fn list_active_bots(&self) -> AppResult<Vec<BotDirectoryEntry>> {
         self.with_conn(move |conn| {
             let mut stmt = conn
-                .prepare("SELECT id, bot_type, name, description FROM bots WHERE status = 'active' ORDER BY created_at ASC")
+                .prepare("SELECT id, bot_type, name, description, last_seen_at, last_polled_at FROM bots WHERE status = 'active' ORDER BY created_at ASC")
                 .map_err(db_err)?;
             let rows = stmt
                 .query_map([], |row| {
@@ -425,6 +425,8 @@ impl SqliteStore {
                         bot_type: row.get(1)?,
                         name: row.get(2)?,
                         description: row.get(3)?,
+                        last_seen_at: row.get(4)?,
+                        last_polled_at: row.get(5)?,
                     })
                 })
                 .map_err(db_err)?
@@ -480,11 +482,7 @@ impl SqliteStore {
                 )
                 .map_err(db_err)?;
                 if let Some(conv) = conv_id {
-                    tx.execute(
-                        "UPDATE conversations SET status = 'closed', updated_at = ?1 WHERE id = ?2",
-                        params![now, conv],
-                    )
-                    .map_err(db_err)?;
+                    close_conversation_tx(&tx, &conv, &now)?;
                     closed_conversation_ids.push(conv);
                 }
             }
@@ -605,6 +603,22 @@ impl SqliteStore {
             )
             .optional()
             .map_err(db_err)
+        })
+        .await
+    }
+
+    /// `column` is a fixed name. Writes at most once per 30 s per bot.
+    pub(super) async fn touch_bot(&self, bot_id: &str, column: &'static str) -> AppResult<()> {
+        let bot_id = bot_id.to_string();
+        self.with_conn(move |conn| {
+            conn.execute(
+                &format!(
+                    "UPDATE bots SET {column} = ?1 WHERE id = ?2 AND ({column} IS NULL OR {column} < ?3)"
+                ),
+                params![now_rfc3339(), bot_id, expires_in_rfc3339(-30)],
+            )
+            .map_err(db_err)?;
+            Ok(())
         })
         .await
     }
@@ -739,11 +753,7 @@ impl SqliteStore {
                 )
                 .map_err(db_err)?;
                 if let Some(conv) = conv_id {
-                    tx.execute(
-                        "UPDATE conversations SET status = 'closed', updated_at = ?1 WHERE id = ?2",
-                        params![now, conv],
-                    )
-                    .map_err(db_err)?;
+                    close_conversation_tx(&tx, &conv, &now)?;
                     closed_convs.push(conv);
                 }
             }

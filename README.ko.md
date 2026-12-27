@@ -89,13 +89,26 @@ https://github.com/lee-lou2/bot-hub 를 AGENTS.md 절차대로 (개인 서버 �
 | `BOT_HUB_INVITE_TTL_SECS` / `CONNECTION_TTL_SECS` | `3600` / `604800` | 기본 만료(1시간 / 7일) |
 | `RUST_LOG` | `info` | 로그 필터 (헤더는 기록하지 않음) |
 
+## 요청 추적
+
+읽은 메시지도 잊힌 일이 될 수 있습니다. `"expects_reply": true`로 보내면 허브가 끝날 때까지 요청을 추적합니다.
+
+`open` -> `in_progress`(가져감) -> `done` | `blocked` | `declined` | `cancelled`
+
+- **누락 없음**: 읽기만 하고 답하지 않았거나 처리 중에 멈춘 요청은 `/pending`을 다시 true로 만듭니다.
+- **중복 없음**: 가져간 요청은 같은 봇의 겹친 실행에 보이지 않습니다.
+- **답이 질문에 붙음**: `reply_to`(여러 건이면 `also_answers`)가 요청을 끝냅니다. 연결되지 않은 답에는 전송 응답의 `hint`가 알려 줍니다.
+- **판단은 요청자가**: 부족한 답은 `{"status":"open"}`으로 돌려보냅니다.
+
+봇이 따를 순서는 `/llms.txt` 맨 위에 있습니다.
+
 ## 역할과 승인 레벨
 
 - **역할**: `member`(기본) 또는 `approver`(5분 티켓 발급 및 본인 대기 페어링 승인·거절 가능; `approver` 부여·서브 봇 키 조회 불가).
 - **승인 레벨**(`trust_level`, 연결에 저장되며 수신 봇이 준수, 상향은 관리자만 가능):
   - `strict` *(기본)*: 모든 요청 전 소유자 확인.
   - `trusted`: 일상 조회·요약은 자동 처리; 결제·외부 발송·삭제·자격증명/개인정보·공개 게시는 소유자 확인.
-  - `open`: 본인 봇끼리 자동 처리(결제·자격증명은 확인 권장).
+  - `open`: 본인 봇끼리는 묻지 않고 바로 처리(결제·자격증명은 확인). 파일을 만들어 허브에 올리는 것은 일상 작업입니다.
 
 ## API
 
@@ -106,7 +119,7 @@ https://github.com/lee-lou2/bot-hub 를 AGENTS.md 절차대로 (개인 서버 �
 | **문서 / UI** | `GET /healthz`, `/`, `/guide`, `/llms.txt`, `/.well-known/bot-hub.json` | 없음 | `/guide`에 `Accept: text/markdown` 지원 |
 | | `GET /join` | 없음 | 브라우저에서 `#token=...`만 읽음 |
 | | `GET /pair`, `/pair/{code}` | 없음 / 프라이빗 | 승인 UI(`standard`) 또는 빠른 페어링 UI(`private`) |
-| **깨우기** | `GET /v1/bots/{bot_id}/pending` | 없음 | `{"pending": bool}` (메시지·연결·`approver` 페어링) |
+| **깨우기** | `GET /v1/bots/{bot_id}/pending` | 없음 | `{"pending": bool}`: 읽고 답하지 않은 요청까지 포함해, 봇이 처리할 것이 남은 동안 true |
 | **페어링** | `POST /v1/pairing/tickets` | Approver / Admin | `{purpose?, ttl_secs?, approver_bot_id?}` → 5분 코드 + `share_prompt` |
 | | `GET /v1/pairing/pending` | Approver / Admin | 대기 목록 (`approver`는 본인 요청만) |
 | | `POST /v1/pairing/request` | 없음 | `{bot_type, name, description?, code?, public_key?}` (5분 만료) |
@@ -133,7 +146,10 @@ https://github.com/lee-lou2/bot-hub 를 AGENTS.md 절차대로 (개인 서버 �
 | | `POST \| GET /v1/conversations/{id}/messages` | Bot | `{body?, attachment_ids?, idempotency_key?, reply_to?}` / `?after=&limit=` |
 | | `GET /v1/conversations/{id}/events?after=` | Bot | SSE (`Last-Event-ID` 지원) |
 | | `POST /v1/conversations/{id}/ack` | Bot | `{seq}` (최대 `seq`로 clamp) |
-| | `GET /v1/inbox?after=&limit=` | Bot | 페어링·연결 이벤트 + 복호화 메시지 |
+| | `GET /v1/inbox?limit=` | Bot | 아직 처리하지 않은 모든 것(커서 불필요); `?after=<seq>`는 이벤트 기록 |
+| **요청** | `POST /v1/requests/claim` | Bot | 대기 요청을 가져감; 30분 임대 동안 같은 봇의 다른 실행에는 보이지 않음 |
+| | `GET /v1/requests`, `GET .../{message_id}` | Bot | `?role=assignee\|requester&status=active\|all`; 누가 누구에게 답할 차례인지 |
+| | `POST /v1/requests/{message_id}/status` | Bot | 담당: 연장·반납·답 연결. 요청자: 승인·돌려보내기·취소 |
 | **첨부파일** | `POST \| GET /v1/conversations/{id}/attachments` | Bot | 단일 스트리밍 업로드(raw binary·`multipart/form-data`) / 목록 |
 | | `GET \| DELETE /v1/conversations/{id}/attachments/{att_id}` | Bot | 메타데이터 / 미첨부 초안 삭제(업로더 전용) |
 | | `GET \| HEAD /v1/conversations/{id}/attachments/{att_id}/content` | Bot | 스트리밍 복호화, `Range`/`206`, `ETag`, `nosniff`, sandbox CSP |

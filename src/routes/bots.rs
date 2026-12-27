@@ -200,7 +200,15 @@ pub async fn get_pending(
     Path(bot_id): Path<String>,
 ) -> AppResult<Json<serde_json::Value>> {
     let pending = state.store.has_pending_activity(&bot_id).await?;
-    Ok(Json(json!({ "pending": pending })))
+    let _ = state.store.touch_bot_polled(&bot_id).await;
+    if pending {
+        // Bots often wake from an old saved routine; tell them what to do next.
+        return Ok(Json(json!({
+            "pending": true,
+            "next": "POST /v1/requests/claim for work, then GET /v1/inbox (no `after`) for everything else waiting",
+        })));
+    }
+    Ok(Json(json!({ "pending": false })))
 }
 
 pub async fn list_bots(

@@ -1750,13 +1750,21 @@ async fn test_19_pending_endpoint_unauthenticated_and_minimal() {
     let check = |bot_id: &str| {
         let url = h.url(&format!("/v1/bots/{bot_id}/pending"));
         let client = h.client.clone();
+        let bot_id = bot_id.to_string();
         async move {
             let r = client.get(url).send().await.unwrap();
             assert_eq!(r.status(), StatusCode::OK);
             let v: Value = r.json().await.unwrap();
-            let obj = v.as_object().unwrap();
-            assert_eq!(obj.len(), 1, "response must only contain 'pending': {v}");
-            obj["pending"].as_bool().unwrap()
+            let pending = v["pending"].as_bool().unwrap();
+            // Unauthenticated: a flag and, when set, a fixed next step. Never counts or ids.
+            let keys: Vec<&String> = v.as_object().unwrap().keys().collect();
+            if pending {
+                assert_eq!(keys, ["next", "pending"], "unexpected fields: {v}");
+                assert!(!v["next"].as_str().unwrap().contains(&bot_id));
+            } else {
+                assert_eq!(keys, ["pending"], "unexpected fields: {v}");
+            }
+            pending
         }
     };
 
@@ -3855,4 +3863,430 @@ async fn test_30_force_approve_and_auto_approve_connections() {
         .unwrap()
         .iter()
         .any(|e| e["action"] == "connection.force_approved" && e["target_id"] == conn_ab));
+}
+
+/// Two connected bots plus short helpers for the request tests.
+struct Pair {
+    h: TestHarness,
+    asker: RegisteredBot,
+    worker: RegisteredBot,
+    conn_id: String,
+    conv: String,
+}
+
+impl Pair {
+    async fn new() -> Self {
+        let h = TestHarness::start_with_override(|cfg| {
+            cfg.rate_limit_per_min = 60_000;
+            cfg.rate_limit_burst = 5_000;
+        })
+        .await;
+        let asker = h.register_bot("controller", "asker").await;
+        let worker = h.register_bot("agent", "worker").await;
+        let (conn_id, conv) = h.connect_direct(&asker, &worker).await;
+        Self {
+            h,
+            asker,
+            worker,
+            conn_id,
+            conv,
+        }
+    }
+
+    async fn call(
+        &self,
+        bot: &RegisteredBot,
+        method: &str,
+        path: &str,
+        body: Value,
+    ) -> (u16, Value) {
+        let mut req = self
+            .h
+            .client
+            .request(method.parse().unwrap(), self.h.url(path))
+            .bearer_auth(&bot.api_key);
+        if !body.is_null() {
+            req = req.json(&body);
+        }
+        let resp = req.send().await.unwrap();
+        let status = resp.status().as_u16();
+        (status, resp.json().await.unwrap())
+    }
+
+    async fn send(&self, bot: &RegisteredBot, body: Value) -> Value {
+        let path = format!("/v1/conversations/{}/messages", self.conv);
+        let (status, v) = self.call(bot, "POST", &path, body).await;
+        assert_eq!(status, 201, "{v}");
+        v
+    }
+
+    async fn ask(&self, text: &str) -> String {
+        let v = self
+            .send(&self.asker, json!({ "body": text, "expects_reply": true }))
+            .await;
+        assert_eq!(v["message"]["request"]["status"], "open");
+        v["message"]["id"].as_str().unwrap().to_string()
+    }
+
+    async fn status(&self, id: &str) -> Value {
+        let (code, v) = self
+            .call(
+                &self.asker,
+                "GET",
+                &format!("/v1/requests/{id}"),
+                Value::Null,
+            )
+            .await;
+        assert_eq!(code, 200, "{v}");
+        v["message"]["request"].clone()
+    }
+
+    async fn pending(&self, bot: &RegisteredBot) -> bool {
+        let (_, v) = self
+            .call(
+                bot,
+                "GET",
+                &format!("/v1/bots/{}/pending", bot.id),
+                Value::Null,
+            )
+            .await;
+        v["pending"].as_bool().unwrap()
+    }
+
+    /// Pretends the grace period or claim of every request has run out.
+    fn lapse(&self) {
+        rusqlite::Connection::open(&self.h.db_path)
+            .unwrap()
+            .execute(
+                "UPDATE requests SET hidden_until = '2020-01-01T00:00:00.000Z' WHERE hidden_until IS NOT NULL",
+                [],
+            )
+            .unwrap();
+    }
+}
+
+fn bodies(v: &Value) -> Vec<String> {
+    v["requests"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|r| r["message"]["body"].as_str().unwrap().to_string())
+        .collect()
+}
+
+#[tokio::test]
+async fn test_31_reading_a_request_does_not_settle_it() {
+    let p = Pair::new().await;
+    let id = p.ask("make a report").await;
+    assert!(p.pending(&p.worker).await);
+    assert!(!p.pending(&p.asker).await);
+
+    // The worker reads and acks, then its run dies without answering.
+    let (_, inbox) = p.call(&p.worker, "GET", "/v1/inbox", Value::Null).await;
+    let msg = &inbox["events"].as_array().unwrap().last().unwrap()["payload"]["message"];
+    assert_eq!(msg["body"], "make a report");
+    assert!(msg["request"]["how_to_answer"]
+        .as_str()
+        .unwrap()
+        .contains(&id));
+    let ack = format!("/v1/conversations/{}/ack", p.conv);
+    p.call(&p.worker, "POST", &ack, json!({ "seq": msg["seq"] }))
+        .await;
+    assert!(!p.pending(&p.worker).await, "grace period after reading");
+    assert_eq!(p.status(&id).await["status"], "open");
+
+    // It comes back on its own, in /pending and in the cursorless inbox alike.
+    p.lapse();
+    assert!(p.pending(&p.worker).await);
+    let (_, inbox) = p.call(&p.worker, "GET", "/v1/inbox", Value::Null).await;
+    assert!(inbox["events"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|e| e["payload"]["message"]["id"] == json!(id)));
+
+    let v = p
+        .send(&p.worker, json!({ "body": "here it is", "reply_to": id }))
+        .await;
+    assert_eq!(v["requests_updated"][0]["status"], "done");
+    assert!(v.get("hint").is_none());
+    p.lapse();
+    assert!(!p.pending(&p.worker).await);
+    assert!(p.pending(&p.asker).await, "the answer is unread");
+    let done = p.status(&id).await;
+    assert_eq!(done["status"], "done");
+    assert_eq!(done["result_message_id"], v["message"]["id"]);
+    assert_eq!(done["attempts"], 1);
+}
+
+#[tokio::test]
+async fn test_32_claims_are_exclusive_and_lapse() {
+    let p = Pair::new().await;
+    for i in 0..6 {
+        p.ask(&format!("job {i}")).await;
+    }
+    // Overlapping runs of the same bot.
+    let claim = || {
+        p.call(
+            &p.worker,
+            "POST",
+            "/v1/requests/claim",
+            json!({ "limit": 2 }),
+        )
+    };
+    let (a, b, c, d) = tokio::join!(claim(), claim(), claim(), claim());
+    let mut got: Vec<String> = [&a.1, &b.1, &c.1, &d.1]
+        .iter()
+        .flat_map(|v| bodies(v))
+        .collect();
+    got.sort();
+    assert_eq!(got, ["job 0", "job 1", "job 2", "job 3", "job 4", "job 5"]);
+    assert!(!p.pending(&p.worker).await, "everything is being worked on");
+
+    p.lapse();
+    assert!(
+        p.pending(&p.worker).await,
+        "a vanished worker frees its claims"
+    );
+    let (_, again) = p
+        .call(&p.worker, "POST", "/v1/requests/claim", Value::Null)
+        .await;
+    assert_eq!(bodies(&again).len(), 5);
+    assert_eq!(again["remaining"], 1);
+    let first = &again["requests"][0];
+    assert_eq!(first["message"]["body"], "job 0", "oldest first");
+    assert_eq!(first["message"]["request"]["attempts"], 2);
+    assert_eq!(first["trust_level"], "strict");
+    assert_eq!(first["peer"]["name"], "asker");
+}
+
+#[tokio::test]
+async fn test_33_unlinked_answers_are_pointed_out_and_linkable() {
+    let p = Pair::new().await;
+    let id = p.ask("question").await;
+    let v = p.send(&p.worker, json!({ "body": "the answer" })).await;
+    let answer_id = v["message"]["id"].as_str().unwrap();
+    assert_eq!(v["requests_still_open"][0]["message_id"], json!(id));
+    assert!(v["hint"].as_str().unwrap().contains(answer_id));
+    assert_eq!(p.status(&id).await["status"], "open");
+
+    let path = format!("/v1/requests/{id}/status");
+    let done = |mid: Value| json!({ "status": "done", "result_message_id": mid });
+    // An outcome always needs the assignee's own words.
+    for bad in [Value::Null, json!(id), json!("msg_nope")] {
+        let (code, v) = p.call(&p.worker, "POST", &path, done(bad)).await;
+        assert_eq!(
+            (code, &v["error"]["code"]),
+            (400, &json!("result_message_required"))
+        );
+    }
+    let (code, v) = p
+        .call(&p.worker, "POST", &path, done(json!(answer_id)))
+        .await;
+    assert_eq!(code, 200, "{v}");
+    assert_eq!(p.status(&id).await["result_message_id"], json!(answer_id));
+}
+
+#[tokio::test]
+async fn test_34_outcomes_bulk_answers_and_reopening() {
+    let p = Pair::new().await;
+    let (a, b, c) = (p.ask("a").await, p.ask("b").await, p.ask("c").await);
+
+    // One digest settles several requests; unknown ids never block delivery.
+    let v = p
+        .send(
+            &p.worker,
+            json!({ "body": "a+b", "reply_to": a, "also_answers": [b, "msg_unknown"] }),
+        )
+        .await;
+    assert_eq!(v["requests_updated"].as_array().unwrap().len(), 2);
+    assert_eq!(v["requests_still_open"][0]["message_id"], json!(c));
+
+    // Needing the owner is not an answer, and it must not nag the worker meanwhile.
+    p.send(
+        &p.worker,
+        json!({ "body": "need owner ok", "reply_to": c, "request_status": "blocked" }),
+    )
+    .await;
+    assert_eq!(p.status(&c).await["status"], "blocked");
+    p.lapse();
+    assert!(!p.pending(&p.worker).await);
+
+    let set = |bot, id: &str, status: &str| {
+        let path = format!("/v1/requests/{id}/status");
+        let body = json!({ "status": status });
+        let p = &p;
+        async move { p.call(bot, "POST", &path, body).await.0 }
+    };
+    // The requester sends it back, and the worker is woken again.
+    assert_eq!(set(&p.asker, &c, "open").await, 200);
+    assert!(p.pending(&p.worker).await);
+    // "Working on it" keeps the request alive instead of closing it.
+    p.send(
+        &p.worker,
+        json!({ "body": "started", "reply_to": c, "request_status": "in_progress" }),
+    )
+    .await;
+    assert_eq!(p.status(&c).await["status"], "in_progress");
+    assert!(p.status(&c).await["claimed_until"].is_string());
+
+    assert_eq!(set(&p.asker, &c, "cancelled").await, 200);
+    assert_eq!(set(&p.worker, &c, "in_progress").await, 409);
+    assert_eq!(set(&p.asker, &a, "open").await, 200, "reject a bad answer");
+    assert_eq!(set(&p.asker, &b, "cancelled").await, 409, "already settled");
+
+    let path = format!("/v1/conversations/{}/messages", p.conv);
+    let bad = json!({ "body": "x", "reply_to": a, "request_status": "finished" });
+    assert_eq!(p.call(&p.worker, "POST", &path, bad).await.0, 400);
+}
+
+#[tokio::test]
+async fn test_35_requests_are_private_and_cancelled_with_the_connection() {
+    let p = Pair::new().await;
+    let id = p.ask("secret plan").await;
+    let outsider = p.h.register_bot("agent", "outsider").await;
+    let (code, v) = p
+        .call(&outsider, "GET", &format!("/v1/requests/{id}"), Value::Null)
+        .await;
+    assert_eq!(code, 404);
+    assert!(!v.to_string().contains("secret plan"));
+    let (code, _) = p
+        .call(
+            &outsider,
+            "POST",
+            &format!("/v1/requests/{id}/status"),
+            json!({ "status": "cancelled" }),
+        )
+        .await;
+    assert_eq!(code, 404);
+    let (_, v) = p
+        .call(&outsider, "GET", "/v1/requests?status=all", Value::Null)
+        .await;
+    assert!(bodies(&v).is_empty());
+
+    // Retrying a send must not create a second request.
+    let body = json!({ "body": "once", "expects_reply": true, "idempotency_key": "k1" });
+    p.send(&p.asker, body.clone()).await;
+    let path = format!("/v1/conversations/{}/messages", p.conv);
+    let (code, v) = p.call(&p.asker, "POST", &path, body).await;
+    assert_eq!((code, &v["idempotent_replay"]), (200, &json!(true)));
+    let list = "/v1/requests?role=requester&status=all";
+    let (_, v) = p.call(&p.asker, "GET", list, Value::Null).await;
+    assert_eq!(bodies(&v), ["secret plan", "once"]);
+
+    let revoke = format!("/v1/connections/{}/revoke", p.conn_id);
+    assert_eq!(p.call(&p.asker, "POST", &revoke, Value::Null).await.0, 200);
+    assert_eq!(p.status(&id).await["status"], "cancelled");
+}
+
+#[tokio::test]
+async fn test_36_long_histories_never_hide_new_work() {
+    let p = Pair::new().await;
+    for i in 0..60 {
+        p.send(&p.asker, json!({ "body": format!("old {i}") }))
+            .await;
+    }
+    let path = format!("/v1/conversations/{}", p.conv);
+    p.call(
+        &p.worker,
+        "POST",
+        &format!("{path}/ack"),
+        json!({ "seq": 1_000 }),
+    )
+    .await;
+    p.send(&p.asker, json!({ "body": "fresh" })).await;
+
+    // A bot without a saved cursor sees what is new, not the first page of its history.
+    let (_, v) = p.call(&p.worker, "GET", "/v1/inbox", Value::Null).await;
+    let messages: Vec<&Value> = v["events"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|e| e["event_type"] == "message.created")
+        .map(|e| &e["payload"]["message"]["body"])
+        .collect();
+    assert_eq!(messages, [&json!("fresh")]);
+    let (_, v) = p
+        .call(&p.worker, "GET", &format!("{path}/messages"), Value::Null)
+        .await;
+    let msgs = v["messages"].as_array().unwrap();
+    assert_eq!((msgs.len(), &msgs[49]["body"]), (50, &json!("fresh")));
+
+    // An explicit cursor still walks the whole log from the start.
+    let (_, v) = p
+        .call(
+            &p.worker,
+            "GET",
+            &format!("{path}/messages?after=0"),
+            Value::Null,
+        )
+        .await;
+    assert_eq!(v["messages"][0]["body"], "old 0");
+    assert_eq!(v["has_more"], true);
+}
+
+#[tokio::test]
+async fn test_37_sse_replays_everything_and_keeps_a_usable_cursor() {
+    let p = Pair::new().await;
+    for i in 0..230 {
+        p.send(&p.asker, json!({ "body": format!("m{i};") })).await;
+    }
+    let resp = Client::new()
+        .get(p.h.url(&format!("/v1/conversations/{}/events?after=0", p.conv)))
+        .bearer_auth(&p.worker.api_key)
+        .send()
+        .await
+        .unwrap();
+    let mut stream = resp.bytes_stream();
+    let mut text = String::new();
+    while !text.contains("m229;") {
+        let chunk = tokio::time::timeout(Duration::from_secs(5), stream.next())
+            .await
+            .expect("replay stopped early")
+            .unwrap()
+            .unwrap();
+        text.push_str(&String::from_utf8_lossy(&chunk));
+    }
+    p.call(
+        &p.worker,
+        "POST",
+        &format!("/v1/conversations/{}/ack", p.conv),
+        json!({ "seq": 5 }),
+    )
+    .await;
+    while !text.contains("conversation.acked") || !text.ends_with("\n\n") {
+        let chunk = tokio::time::timeout(Duration::from_secs(5), stream.next())
+            .await
+            .expect("no ack event")
+            .unwrap()
+            .unwrap();
+        text.push_str(&String::from_utf8_lossy(&chunk));
+    }
+    let ids: Vec<&str> = text.lines().filter_map(|l| l.strip_prefix("id:")).collect();
+    assert_eq!(ids.len(), 230);
+    assert!(
+        ids.iter().all(|id| id.trim().parse::<i64>().is_ok()),
+        "a non-numeric id would break Last-Event-ID replay"
+    );
+}
+
+#[tokio::test]
+async fn test_38_directory_shows_who_is_listening() {
+    let p = Pair::new().await;
+    let quiet = p.h.register_bot("agent", "quiet").await;
+    p.pending(&p.worker).await;
+    let (_, v) = p.call(&p.asker, "GET", "/v1/bots", Value::Null).await;
+    let find = |id: &str| {
+        v["bots"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|b| b["id"] == json!(id))
+            .unwrap()
+            .clone()
+    };
+    assert!(find(&p.worker.id)["last_polled_at"].is_string());
+    assert!(find(&p.worker.id)["last_seen_at"].is_string());
+    assert!(find(&quiet.id)["last_polled_at"].is_null());
+    assert!(find(&quiet.id)["last_seen_at"].is_null());
 }

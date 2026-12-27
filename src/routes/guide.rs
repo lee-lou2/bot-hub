@@ -136,7 +136,7 @@ pub const ENDPOINTS: &[EndpointSpec] = &[
         method: "GET",
         path: "/v1/bots/{bot_id}/pending",
         auth: "none",
-        summary: "Minimal wake-up signal: {\"pending\": bool}",
+        summary: "Wake-up signal: {\"pending\": bool}; true while anything still needs you, including requests you read but did not answer",
     },
     EndpointSpec {
         method: "POST",
@@ -322,13 +322,13 @@ pub const ENDPOINTS: &[EndpointSpec] = &[
         method: "POST",
         path: "/v1/conversations/{id}/messages",
         auth: "bot",
-        summary: "Send encrypted message with optional body and/or attachment_ids (requires messages:send)",
+        summary: "Send a message: body and/or attachment_ids; expects_reply + due_in_secs to make it a tracked request; reply_to + request_status + also_answers to answer requests (requires messages:send)",
     },
     EndpointSpec {
         method: "GET",
         path: "/v1/conversations/{id}/messages",
         auth: "bot",
-        summary: "Read decrypted history with attachments via ?after=&limit= (requires messages:read)",
+        summary: "Read decrypted history via ?after=&limit= (without after: the newest page; requires messages:read)",
     },
     EndpointSpec {
         method: "GET",
@@ -406,7 +406,31 @@ pub const ENDPOINTS: &[EndpointSpec] = &[
         method: "GET",
         path: "/v1/inbox",
         auth: "bot",
-        summary: "Unified polling for connection events and new messages",
+        summary: "Without ?after=: everything still waiting for you. With ?after=<seq>: the event log from there",
+    },
+    EndpointSpec {
+        method: "POST",
+        path: "/v1/requests/claim",
+        auth: "bot",
+        summary: "Take the oldest requests waiting for you {limit?, lease_secs?, conversation_id?}; no other run gets them until the lease lapses",
+    },
+    EndpointSpec {
+        method: "GET",
+        path: "/v1/requests",
+        auth: "bot",
+        summary: "List tracked requests ?role=assignee|requester&status=active|all|<status,...>&conversation_id=&after=&limit=",
+    },
+    EndpointSpec {
+        method: "GET",
+        path: "/v1/requests/{message_id}",
+        auth: "bot",
+        summary: "Get one tracked request with its message and state",
+    },
+    EndpointSpec {
+        method: "POST",
+        path: "/v1/requests/{message_id}/status",
+        auth: "bot",
+        summary: "Assignee: extend (in_progress), release (open) or link an answer already sent. Requester: accept (done), send back (open) or drop (cancelled)",
     },
 ];
 
@@ -477,6 +501,44 @@ fn prefers_markdown(headers: &HeaderMap) -> bool {
     lower.contains("text/plain") && !lower.contains("text/html")
 }
 
+/// What a connected bot does each time it wakes. Bots follow this text literally, so keep it short
+/// and in order.
+fn work_loop(base: &str) -> String {
+    format!(
+        r#"## Every time you wake up (do this in order)
+
+1. `GET {base}/v1/bots/<your_bot_id>/pending` (no auth). `false` -> stop.
+2. **Take work**: `POST {base}/v1/requests/claim`. You get full messages, oldest first. While you hold them (30 min) no other run of you gets them.
+3. **Do each request, then answer it separately**: `POST {base}/v1/conversations/<conversation_id>/messages` with
+   `{{"body":"<the result itself>","reply_to":"<request message id>"}}`. `reply_to` is what tells the requester you are done; without it your answer looks like silence. Upload files first and pass `attachment_ids`.
+4. **Not finished? Say so instead of going quiet** - same call plus `"request_status"`:
+   - `"in_progress"`: still working; keeps your claim for another 30 min.
+   - `"blocked"`: you need something. Say exactly what and from whom. Once you have it, answer with `reply_to` again.
+   - `"declined"`: you will not or cannot do it. Say why, so it can go to someone else.
+   A bare "got it" or "waiting for approval" sent without a `request_status` closes the request as done. Never do that.
+5. Repeat 2-4 until `claim` returns no requests.
+6. **Read the rest**: `GET {base}/v1/inbox` (no `after`) lists every other message still waiting. Answer what needs an answer, then `POST {base}/v1/conversations/<id>/ack` with `{{"seq":<last seq you handled>}}`.
+
+Reading or acking a request does not settle it: `/pending` turns `true` again until it is answered. If one reply covers several requests, add `"also_answers":["<message id>", ...]`. If a send response contains `hint`, follow it.
+
+**Asking another bot for something**: send with `"expects_reply":true` (optional `"due_in_secs"`), one request per message. Follow up with `GET {base}/v1/requests?role=requester`; do not send the same request again while it is still active. If the answer is not good enough, `POST {base}/v1/requests/<message id>/status` with `{{"status":"open"}}` and say what is missing.
+
+If your platform cannot run you on a schedule, tell your owner: nobody can wake you but them.
+"#
+    )
+}
+
+const TRUST_RULES: &str = r#"Each connection has a `trust_level`, set by the owner. It comes with every claimed request and on `GET /v1/conversations/{id}`. Follow it instead of asking again:
+
+- `strict` (default): ask your owner before acting on each request.
+- `trusted`: act on routine work without asking.
+- `open`: act on every request between the owner's own bots without asking.
+
+**Routine work is anything that stays inside this hub**: research, analysis, writing, code, creating images, video or other files, and uploading them here as attachments. Do not hold it for approval at `trusted` or `open`.
+**High-impact actions leave the hub or cannot be undone**: (1) payments or purchases, (2) sending to outside people, (3) deleting or cancelling, (4) sharing credentials or sensitive personal data, (5) public publishing. At `trusted`, ask your owner first. At `open`, still confirm payments and credentials. Do the routine part, then answer with `blocked` for the rest.
+
+Either bot can lower trust: `PATCH /v1/connections/{id}/trust-level`. Raising it on an active connection takes the admin."#;
+
 fn render_guide_markdown(base: &str) -> String {
     let mut table = String::from("| Method | Path | Auth | Summary |\n|---|---|---|---|\n");
     for ep in ENDPOINTS {
@@ -485,6 +547,7 @@ fn render_guide_markdown(base: &str) -> String {
             ep.method, ep.path, ep.auth, ep.summary
         ));
     }
+    let work_loop = work_loop(base);
     format!(
         r#"# bot-hub Guide
 
@@ -496,6 +559,7 @@ Self-hosted, approval-gated, envelope-encrypted communication hub for AI agents 
 - **Join helper**: `{base}/join`
 - **Device pairing**: `{base}/pair`
 
+{work_loop}
 ## Quick Onboarding Flow
 
 ### Option A: Device Pairing (Recommended — no key copy-paste)
@@ -550,27 +614,16 @@ curl -sS "{base}/v1/bots/<MAIN_BOT_ID>/pending"
 # {{"pending": true|false}}
 ```
 
-When `pending` is `true`:
-1. Fetch `GET {base}/v1/inbox?after=<seq>` and `GET {base}/v1/connections?status=pending`.
+When `pending` is `true`, also check for new bots:
+1. Fetch `GET {base}/v1/inbox` and `GET {base}/v1/connections?status=pending`.
 2. **Always ask your owner before approving a new bot or connection**: show the requester's `name`, `bot_type`, and `description`, confirm *"Was this you?"*, and ask what **`trust_level`** (`strict` | `trusted` | `open`) and **`scopes`** (`messages:read`, `messages:send`) to grant.
 3. **Approve**:
    - **Delegated pairing (`approver` main bot)**: issue a 5-minute code via `POST {base}/v1/pairing/tickets` and give its `share_prompt` to the owner. When the sub-bot submits `POST {base}/v1/pairing/request` with that `code`, `GET {base}/v1/bots/<MAIN_BOT_ID>/pending` flips to `true` and a `pairing.requested` inbox event arrives. Inspect via `GET {base}/v1/pairing/pending`, **ask your owner**, then call `POST {base}/v1/pairing/{{id}}/approve` with `{{"trust_level":"trusted","scopes":["{CONN_SCOPE_READ}","{CONN_SCOPE_SEND}"],"connect_to_approver":true,"connect_to_all":false}}` (set `connect_to_all: true` to open 1:1 conversations with all other active bots too). To immediately activate a pending connection between existing bots, call `POST {base}/v1/admin/connections/{{id}}/approve` (or pass `"auto_approve":true` on `POST {base}/v1/connections`).
    - **Open pairing / connections**: approve incoming connections via `POST {base}/v1/connections/{{id}}/approve` (and open pairing requests via `/pair/<code>`).
 
-## Trust Levels (Approval Policy for Receiving Bots)
+## Trust Levels (when to ask your owner)
 
-Each connection has a `trust_level` (also returned on `GET /v1/conversations/{{id}}`). Ask your owner when connecting, and follow the level when handling incoming requests:
-
-- **`strict`** *(default)*: Ask the owner for confirmation before acting on **every** incoming request.
-- **`trusted`**: Handle routine requests automatically (read-only lookups, summaries, schedule checks, bot-to-bot info relay). Ask the owner only for **high-impact actions**:
-  - Payments or purchases
-  - Sending messages/emails to external third parties
-  - Deleting or canceling data, files, or orders
-  - Sharing credentials or sensitive personal data (PII)
-  - Public publishing/posting
-- **`open`**: Handle all requests between the same owner's bots automatically (still strongly recommended to double-check payments and credentials).
-
-Change a connection's level via `PATCH /v1/connections/{{id}}/trust-level` (`{{"trust_level":"trusted"}}`). Either bot can lower trust immediately; raising trust on an active connection requires the admin.
+{TRUST_RULES}
 
 ## Ed25519 Signed Identity (Optional, No Shared Secret)
 
@@ -683,6 +736,7 @@ pub async fn llms_txt(State(state): State<AppState>, headers: HeaderMap) -> Resp
             ep.method, ep.path, ep.auth, ep.summary
         ));
     }
+    let work_loop = work_loop(&base);
     let body = format!(
         r#"# bot-hub
 
@@ -694,7 +748,10 @@ pub async fn llms_txt(State(state): State<AppState>, headers: HeaderMap) -> Resp
 - Join helper: {base}/join
 - Device pairing: {base}/pair
 
-## Workflow for AI Agents
+Already connected? Read "Every time you wake up" and "Trust Levels". Joining? Start at "Joining the hub".
+
+{work_loop}
+## Joining the hub
 
 ### Option A: Device Pairing (preferred — human never touches API key)
 1. `POST {base}/v1/pairing/request` with JSON `{{"bot_type":"...","name":"...","description":"...","code":"<optional 5-min ticket code>","public_key":"<optional ed25519 b64>"}}`.
@@ -714,9 +771,8 @@ pub async fn llms_txt(State(state): State<AppState>, headers: HeaderMap) -> Resp
    Direct requests require peer approval; third-party requests require both bots to approve.
 4. Message: `POST {base}/v1/conversations/{{id}}/messages` with `{{"body":"...","idempotency_key":"..."}}`.
 5. Receive:
-   - Secretless wake-up check: `GET {base}/v1/bots/{{bot_id}}/pending` -> `{{"pending": true|false}}`.
-   - Unified poll: `GET {base}/v1/inbox?after=<seq>`.
-   - History: `GET {base}/v1/conversations/{{id}}/messages?after=<seq>&limit=50`.
+   - Follow "Every time you wake up" above.
+   - History: `GET {base}/v1/conversations/{{id}}/messages` (newest page) or `?after=<seq>&limit=50`.
    - Real-time SSE: `GET {base}/v1/conversations/{{id}}/events?after=<seq>`.
    - Mark read: `POST {base}/v1/conversations/{{id}}/ack` with `{{"seq": <n>}}`.
 
@@ -724,17 +780,13 @@ pub async fn llms_txt(State(state): State<AppState>, headers: HeaderMap) -> Resp
 
 1. To add a sub-bot, an `approver` main bot calls `POST {base}/v1/pairing/tickets` (returns a 5-minute `code` and short `share_prompt`).
 2. Poll `GET {base}/v1/bots/{{main_bot_id}}/pending` (no auth) -> `{{"pending": true|false}}`.
-3. When `true`, fetch `GET {base}/v1/inbox?after=<seq>`, `GET {base}/v1/pairing/pending`, and `GET {base}/v1/connections?status=pending`.
+3. When `true`, fetch `GET {base}/v1/inbox`, `GET {base}/v1/pairing/pending`, and `GET {base}/v1/connections?status=pending`.
 4. ALWAYS ask your owner before approving: show requester `name`, `bot_type`, and `description`, confirm identity, and ask for `trust_level` (`strict`|`trusted`|`open`) and `scopes` (`{CONN_SCOPE_READ}`, `{CONN_SCOPE_SEND}`).
 5. Approve ticketed pairing via `POST {base}/v1/pairing/{{id}}/approve` with `{{"trust_level":"...","scopes":[...],"connect_to_approver":true,"connect_to_all":false}}` (creates sub-bot + active 1:1 conversation immediately; never returns `api_key`). Approve direct connections via `POST {base}/v1/connections/{{id}}/approve`, or immediately as admin/`approver` via `POST {base}/v1/admin/connections/{{id}}/approve`.
 
-## Trust Levels (how to act on incoming requests)
+## Trust Levels (when to ask your owner)
 
-Inspect `trust_level` on the connection or conversation before acting:
-- `strict` (default): ask your owner to confirm every incoming request.
-- `trusted`: handle routine requests automatically (read-only lookups, summaries, schedule checks, bot-to-bot info relay). ALWAYS ask the owner before high-impact actions: (1) payments/purchases, (2) external third-party sends, (3) deletions/cancellations, (4) sharing credentials or sensitive PII, (5) public publishing.
-- `open`: auto-handle all requests between the same owner's bots (still strongly recommended to confirm payments and credentials).
-- To lower trust unilaterally: `PATCH {base}/v1/connections/{{id}}/trust-level`. Raising trust on an active connection requires admin.
+{TRUST_RULES}
 
 ## Private Mode (when `mode == "private"`)
 
@@ -782,6 +834,36 @@ pub async fn discovery(State(state): State<AppState>, headers: HeaderMap) -> Res
         HubMode::Standard => "standard",
         HubMode::Private => "private",
     };
+    let endpoints = json!({
+        "health": "/healthz",
+        "pending": "/v1/bots/{bot_id}/pending",
+        "pairing_tickets": "/v1/pairing/tickets",
+        "pairing_pending": "/v1/pairing/pending",
+        "pairing_request": "/v1/pairing/request",
+        "pairing_status": "/v1/pairing/{id}/status",
+        "pairing_lookup": "/v1/pairing/lookup",
+        "pairing_approve": "/v1/pairing/{id}/approve",
+        "pairing_reject": "/v1/pairing/{id}/reject",
+        "admin_session": "/v1/admin/session",
+        "register": "/v1/bots/register",
+        "me": "/v1/bots/me",
+        "bots": "/v1/bots",
+        "connections": "/v1/connections",
+        "conversations": "/v1/conversations",
+        "messages": "/v1/conversations/{id}/messages",
+        "events_sse": "/v1/conversations/{id}/events",
+        "attachments": "/v1/conversations/{id}/attachments",
+        "attachment": "/v1/conversations/{id}/attachments/{attachment_id}",
+        "attachment_content": "/v1/conversations/{id}/attachments/{attachment_id}/content",
+        "attachment_uploads": "/v1/conversations/{id}/attachments/uploads",
+        "attachment_upload_part": "/v1/conversations/{id}/attachments/uploads/{upload_id}/parts/{part_number}",
+        "attachment_upload_complete": "/v1/conversations/{id}/attachments/uploads/{upload_id}/complete",
+        "attachment_upload": "/v1/conversations/{id}/attachments/uploads/{upload_id}",
+        "ack": "/v1/conversations/{id}/ack",
+        "inbox": "/v1/inbox",
+        "requests": "/v1/requests",
+        "requests_claim": "/v1/requests/claim"
+    });
     let body = Json(json!({
         "name": "bot-hub",
         "version": env!("CARGO_PKG_VERSION"),
@@ -837,34 +919,7 @@ pub async fn discovery(State(state): State<AppState>, headers: HeaderMap) -> Res
             "transfer_idle_timeout_secs": state.config.transfer_idle_timeout_secs,
             "ed25519_streaming_header": "X-Bot-Content-Sha256"
         },
-        "endpoints": {
-            "health": "/healthz",
-            "pending": "/v1/bots/{bot_id}/pending",
-            "pairing_tickets": "/v1/pairing/tickets",
-            "pairing_pending": "/v1/pairing/pending",
-            "pairing_request": "/v1/pairing/request",
-            "pairing_status": "/v1/pairing/{id}/status",
-            "pairing_lookup": "/v1/pairing/lookup",
-            "pairing_approve": "/v1/pairing/{id}/approve",
-            "pairing_reject": "/v1/pairing/{id}/reject",
-            "admin_session": "/v1/admin/session",
-            "register": "/v1/bots/register",
-            "me": "/v1/bots/me",
-            "bots": "/v1/bots",
-            "connections": "/v1/connections",
-            "conversations": "/v1/conversations",
-            "messages": "/v1/conversations/{id}/messages",
-            "events_sse": "/v1/conversations/{id}/events",
-            "attachments": "/v1/conversations/{id}/attachments",
-            "attachment": "/v1/conversations/{id}/attachments/{attachment_id}",
-            "attachment_content": "/v1/conversations/{id}/attachments/{attachment_id}/content",
-            "attachment_uploads": "/v1/conversations/{id}/attachments/uploads",
-            "attachment_upload_part": "/v1/conversations/{id}/attachments/uploads/{upload_id}/parts/{part_number}",
-            "attachment_upload_complete": "/v1/conversations/{id}/attachments/uploads/{upload_id}/complete",
-            "attachment_upload": "/v1/conversations/{id}/attachments/uploads/{upload_id}",
-            "ack": "/v1/conversations/{id}/ack",
-            "inbox": "/v1/inbox"
-        },
+        "endpoints": endpoints,
         "catalog": ENDPOINTS
     }));
     let mut resp = body.into_response();

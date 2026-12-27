@@ -229,6 +229,7 @@ async fn authenticate_bot(parts: &Parts, state: &AppState) -> AppResult<BotAuth>
                 "bot account is disabled",
             ));
         }
+        let _ = state.store.touch_bot_seen(&verified.0.id).await;
         return Ok(BotAuth {
             bot: verified.0.clone(),
             key_id: "ed25519".to_string(),
@@ -264,6 +265,7 @@ async fn authenticate_bot(parts: &Parts, state: &AppState) -> AppResult<BotAuth>
         ));
     }
     let _ = state.store.touch_api_key(&key.key_id).await;
+    let _ = state.store.touch_bot_seen(&key.bot.id).await;
     Ok(BotAuth {
         bot: key.bot,
         key_id: key.key_id,

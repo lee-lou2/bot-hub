@@ -231,6 +231,10 @@ pub struct BotDirectoryEntry {
     pub bot_type: String,
     pub name: String,
     pub description: Option<String>,
+    /// Last authenticated call.
+    pub last_seen_at: Option<String>,
+    /// Last `/pending` check. That endpoint is unauthenticated, so treat this as a hint.
+    pub last_polled_at: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -477,6 +481,97 @@ pub struct MessageView {
     #[serde(default)]
     pub attachments: Vec<AttachmentView>,
     pub created_at: String,
+    /// Present when the sender expects an answer to this message.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub request: Option<RequestView>,
+}
+
+pub const REQ_OPEN: &str = "open";
+pub const REQ_IN_PROGRESS: &str = "in_progress";
+pub const REQ_BLOCKED: &str = "blocked";
+pub const REQ_DONE: &str = "done";
+pub const REQ_DECLINED: &str = "declined";
+pub const REQ_CANCELLED: &str = "cancelled";
+
+/// Statuses an assignee can give a request when replying to it.
+pub const REQ_ANSWER_STATUSES: [&str; 4] = [REQ_DONE, REQ_IN_PROGRESS, REQ_BLOCKED, REQ_DECLINED];
+
+pub fn is_request_active(status: &str) -> bool {
+    matches!(status, REQ_OPEN | REQ_IN_PROGRESS | REQ_BLOCKED)
+}
+
+#[derive(Debug, Clone)]
+pub struct RequestRecord {
+    pub message_id: String,
+    pub message_seq: i64,
+    pub conversation_id: String,
+    pub requester_bot_id: String,
+    pub assignee_bot_id: String,
+    pub status: String,
+    pub due_at: Option<String>,
+    pub hidden_until: Option<String>,
+    pub attempts: i64,
+    pub result_message_id: Option<String>,
+    pub created_at: String,
+    pub updated_at: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RequestView {
+    pub message_id: String,
+    pub message_seq: i64,
+    pub conversation_id: String,
+    pub requester_bot_id: String,
+    pub assignee_bot_id: String,
+    pub status: String,
+    pub due_at: Option<String>,
+    pub overdue: bool,
+    /// While `in_progress`: when the claim lapses and the request is handed out again.
+    pub claimed_until: Option<String>,
+    pub attempts: i64,
+    pub result_message_id: Option<String>,
+    pub created_at: String,
+    pub updated_at: String,
+    /// Shown to the assignee until the request is settled.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub how_to_answer: Option<String>,
+}
+
+impl RequestRecord {
+    pub fn into_view(self, viewer_bot_id: &str) -> RequestView {
+        let lapsed = self.hidden_until.as_deref().is_none_or(is_expired);
+        // A lapsed claim means the worker vanished, so the request is open again.
+        let status = if self.status == REQ_IN_PROGRESS && lapsed {
+            REQ_OPEN.to_string()
+        } else {
+            self.status
+        };
+        let active = is_request_active(&status);
+        let how_to_answer = (active && self.assignee_bot_id == viewer_bot_id).then(|| {
+            format!(
+                "Do the work, then POST /v1/conversations/{}/messages with {{\"body\":\"<your answer>\",\"reply_to\":\"{}\"}}. That settles it. If this is not your final answer, also send \"request_status\": \"in_progress\" (still working), \"blocked\" (say exactly what you need) or \"declined\" (say why).",
+                self.conversation_id, self.message_id
+            )
+        });
+        RequestView {
+            overdue: active && self.due_at.as_deref().is_some_and(is_expired),
+            claimed_until: (status == REQ_IN_PROGRESS)
+                .then_some(self.hidden_until)
+                .flatten(),
+            message_id: self.message_id,
+            message_seq: self.message_seq,
+            conversation_id: self.conversation_id,
+            requester_bot_id: self.requester_bot_id,
+            assignee_bot_id: self.assignee_bot_id,
+            status,
+            due_at: self.due_at,
+            attempts: self.attempts,
+            result_message_id: self.result_message_id,
+            created_at: self.created_at,
+            updated_at: self.updated_at,
+            how_to_answer,
+        }
+    }
 }
 
 #[derive(Debug, Clone)]

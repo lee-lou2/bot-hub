@@ -9,6 +9,7 @@ pub mod inbox;
 pub mod messages;
 pub mod pairing;
 pub mod private;
+pub mod requests;
 
 use axum::{
     extract::DefaultBodyLimit,
@@ -144,7 +145,14 @@ pub fn build_router(state: AppState) -> Router {
             "/conversations/{id}/attachments/{attachment_id}/content",
             get(attachments::download_attachment).head(attachments::head_attachment),
         )
-        .route("/inbox", get(inbox::poll_inbox));
+        .route("/inbox", get(inbox::poll_inbox))
+        .route("/requests", get(requests::list_requests))
+        .route("/requests/claim", post(requests::claim_requests))
+        .route("/requests/{message_id}", get(requests::get_request))
+        .route(
+            "/requests/{message_id}/status",
+            post(requests::update_request_status),
+        );
 
     let trace = TraceLayer::new_for_http()
         .make_span_with(

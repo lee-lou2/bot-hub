@@ -4,6 +4,7 @@ mod bots;
 mod connections;
 mod messaging;
 mod pairing;
+mod requests;
 mod row;
 
 use std::{
@@ -22,15 +23,16 @@ use crate::{
     models::{
         ApiKeyMeta, AuditLogRecord, AuthenticatedKey, BotDirectoryEntry, BotRecord,
         ConnectionRecord, ConversationRecord, ConversationView, InboxEventRecord, InviteRecord,
-        NewAuditLog, PairingRequestRecord, PairingTicketRecord, StoredAttachment, StoredMessage,
-        UploadSessionRecord,
+        NewAuditLog, PairingRequestRecord, PairingTicketRecord, RequestRecord, StoredAttachment,
+        StoredMessage, UploadSessionRecord,
     },
     store::{
         ApproveOutcome, ApprovePairingInput, ApprovePairingOutcome, ClaimPairingOutcome,
         CreateApiKeyInput, CreateConnectionInput, CreateInviteInput, CreatePairingRequestInput,
         CreatePairingTicketInput, CreateUploadSessionInput, DisableBotOutcome, ExpiredMediaCleanup,
-        InsertAttachmentInput, InsertMessageInput, InsertMessageOutcome, MediaStorageUsage,
-        RegisterBotDirectInput, RegisterBotInput, Store, UpdateBotProfileInput,
+        InsertAttachmentInput, InsertMessageInput, InsertMessageOutcome, ListRequestsFilter,
+        MediaStorageUsage, RegisterBotDirectInput, RegisterBotInput, Store, UpdateBotProfileInput,
+        UpdateRequestInput,
     },
 };
 
@@ -80,6 +82,8 @@ impl SqliteStore {
             )?;
             ensure_column(&tx, "bots", "public_key", "TEXT")?;
             ensure_column(&tx, "bots", "role", "TEXT NOT NULL DEFAULT 'member'")?;
+            ensure_column(&tx, "bots", "last_seen_at", "TEXT")?;
+            ensure_column(&tx, "bots", "last_polled_at", "TEXT")?;
             ensure_column(&tx, "pairing_requests", "approver_bot_id", "TEXT")?;
             ensure_column(&tx, "pairing_requests", "ticket_id", "TEXT")?;
             ensure_column(&tx, "pairing_requests", "scopes", "TEXT")?;
@@ -187,6 +191,12 @@ impl Store for SqliteStore {
     }
     async fn find_api_key_by_hash(&self, key_hash: &str) -> AppResult<Option<AuthenticatedKey>> {
         SqliteStore::find_api_key_by_hash(self, key_hash).await
+    }
+    async fn touch_bot_seen(&self, bot_id: &str) -> AppResult<()> {
+        self.touch_bot(bot_id, "last_seen_at").await
+    }
+    async fn touch_bot_polled(&self, bot_id: &str) -> AppResult<()> {
+        self.touch_bot(bot_id, "last_polled_at").await
     }
     async fn touch_api_key(&self, key_id: &str) -> AppResult<()> {
         SqliteStore::touch_api_key(self, key_id).await
@@ -340,6 +350,38 @@ impl Store for SqliteStore {
     ) -> AppResult<Vec<StoredMessage>> {
         SqliteStore::list_messages(self, conv_id, after_seq, limit).await
     }
+    async fn list_latest_messages(
+        &self,
+        conv_id: &str,
+        limit: i64,
+    ) -> AppResult<Vec<StoredMessage>> {
+        self.list_latest_messages(conv_id, limit).await
+    }
+    async fn list_requests(&self, filter: ListRequestsFilter) -> AppResult<Vec<RequestRecord>> {
+        self.list_requests(filter).await
+    }
+    async fn get_request(&self, message_id: &str) -> AppResult<Option<RequestRecord>> {
+        self.get_request(message_id).await
+    }
+    async fn requests_for_messages(
+        &self,
+        message_ids: &[String],
+    ) -> AppResult<HashMap<String, RequestRecord>> {
+        self.requests_for_messages(message_ids).await
+    }
+    async fn claim_requests(
+        &self,
+        bot_id: &str,
+        conversation_id: Option<&str>,
+        limit: i64,
+        lease_secs: i64,
+    ) -> AppResult<(Vec<RequestRecord>, i64)> {
+        self.claim_requests(bot_id, conversation_id, limit, lease_secs)
+            .await
+    }
+    async fn update_request(&self, input: UpdateRequestInput) -> AppResult<RequestRecord> {
+        self.update_request(input).await
+    }
     async fn get_message_by_id(&self, msg_id: &str) -> AppResult<Option<StoredMessage>> {
         SqliteStore::get_message_by_id(self, msg_id).await
     }
@@ -467,6 +509,14 @@ impl Store for SqliteStore {
         limit: i64,
     ) -> AppResult<Vec<InboxEventRecord>> {
         SqliteStore::list_inbox_events(self, recipient_bot_id, after_seq, limit).await
+    }
+    async fn list_waiting_inbox_events(
+        &self,
+        recipient_bot_id: &str,
+        limit: i64,
+    ) -> AppResult<Vec<InboxEventRecord>> {
+        self.list_waiting_inbox_events(recipient_bot_id, limit)
+            .await
     }
     async fn write_audit(&self, entry: NewAuditLog) -> AppResult<()> {
         SqliteStore::write_audit(self, entry).await

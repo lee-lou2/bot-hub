@@ -119,6 +119,27 @@ CREATE UNIQUE INDEX IF NOT EXISTS idx_messages_idempotency
     ON messages(conversation_id, sender_bot_id, idempotency_key)
     WHERE idempotency_key IS NOT NULL;
 
+-- A message its sender expects an answer to. Reading it does not settle it; only an answer
+-- (or the requester closing it) does. Metadata only: bodies stay encrypted in `messages`.
+CREATE TABLE IF NOT EXISTS requests (
+    message_id TEXT PRIMARY KEY REFERENCES messages(id),
+    message_seq INTEGER NOT NULL,
+    conversation_id TEXT NOT NULL REFERENCES conversations(id),
+    requester_bot_id TEXT NOT NULL REFERENCES bots(id),
+    assignee_bot_id TEXT NOT NULL REFERENCES bots(id),
+    status TEXT NOT NULL,
+    due_at TEXT,
+    hidden_until TEXT,
+    attempts INTEGER NOT NULL DEFAULT 0,
+    result_message_id TEXT REFERENCES messages(id),
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_requests_assignee ON requests(assignee_bot_id, status);
+CREATE INDEX IF NOT EXISTS idx_requests_requester ON requests(requester_bot_id, message_seq);
+CREATE INDEX IF NOT EXISTS idx_requests_conversation ON requests(conversation_id, status);
+
 CREATE TABLE IF NOT EXISTS inbox_events (
     seq INTEGER PRIMARY KEY AUTOINCREMENT,
     recipient_bot_id TEXT NOT NULL REFERENCES bots(id),

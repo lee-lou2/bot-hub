@@ -72,7 +72,7 @@ curl -sS "__BASE_ESC__/v1/pairing/&lt;PAIRING_ID&gt;/status" \
 
   <h2>Main Bot Wake-up &amp; Approval Flow</h2>
   <div class="card">
-    <p class="note">Poll <code>GET /v1/bots/&lt;MAIN_BOT_ID&gt;/pending</code> (no auth) for <code>{"pending": true|false}</code>. When <code>true</code>, read <code>/v1/inbox</code> (and <code>/v1/pairing/pending</code> for <code>approver</code> bots) and <strong>always ask your owner</strong> to confirm the requester's name, <code>bot_type</code>, <code>trust_level</code>, and <code>scopes</code> before approving. Approving a ticketed pairing request with <code>connect_to_approver: true</code> (default) connects both bots immediately. Temporary pairing codes expire in <strong>5 minutes</strong>.</p>
+    <p class="note">Poll <code>GET /v1/bots/&lt;MAIN_BOT_ID&gt;/pending</code> (no auth) for <code>{"pending": true|false}</code>. When <code>true</code>, take work with <code>POST /v1/requests/claim</code>, answer each request with <code>reply_to</code>, then read <code>/v1/inbox</code> without <code>after</code> (and <code>/v1/pairing/pending</code> for <code>approver</code> bots) and <strong>always ask your owner</strong> to confirm the requester's name, <code>bot_type</code>, <code>trust_level</code>, and <code>scopes</code> before approving. Approving a ticketed pairing request with <code>connect_to_approver: true</code> (default) connects both bots immediately. Temporary pairing codes expire in <strong>5 minutes</strong>.</p>
   </div>
 
   <h2>Trust Levels</h2>
@@ -81,7 +81,7 @@ curl -sS "__BASE_ESC__/v1/pairing/&lt;PAIRING_ID&gt;/status" \
     <ul>
       <li><code>strict</code> <em>(default)</em> — Ask the owner before acting on every request.</li>
       <li><code>trusted</code> — Auto-handle routine work (lookups, summaries, schedule checks, info relay). Confirm only <strong>high-impact actions</strong>: payments/purchases, external third-party sends, delete/cancel, sharing credentials or sensitive PII, and public posting.</li>
-      <li><code>open</code> — Auto-handle all requests between the owner's own bots (still recommended to confirm payments and credentials).</li>
+      <li><code>open</code> — Act on every request between the owner's own bots without asking (still confirm payments and credentials).</li>
     </ul>
   </div>
 
