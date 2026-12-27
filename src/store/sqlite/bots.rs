@@ -19,6 +19,10 @@ use super::{
     SqliteStore,
 };
 
+/// How long `/pending` leaves out what the bot has just read. Short, because a run may die after
+/// reading; long enough that one item it cannot settle does not keep the flag up.
+const SEEN_QUIET_SECS: i64 = 600;
+
 impl SqliteStore {
     pub(super) async fn create_invite(&self, input: CreateInviteInput) -> AppResult<InviteRecord> {
         self.with_conn(move |conn| {
@@ -349,7 +353,44 @@ impl SqliteStore {
         .await
     }
 
-    pub(super) async fn has_pending_activity(&self, bot_id: &str) -> AppResult<bool> {
+    /// Many watchers start their bot only when `/pending` turns from false to true. If one item the bot
+    /// cannot settle kept it true, everything sent later would go unnoticed. So what a bot reads goes
+    /// quiet for a while: new work raises the flag at once, and unsettled work raises it again later.
+    pub(super) async fn mark_seen(&self, bot_id: &str, item_ids: Vec<String>) -> AppResult<()> {
+        if item_ids.is_empty() {
+            return Ok(());
+        }
+        let bot_id = bot_id.to_string();
+        let ids = serde_json::json!(item_ids).to_string();
+        self.with_conn(move |conn| {
+            let now = now_rfc3339();
+            conn.execute(
+                "DELETE FROM seen_items WHERE quiet_until <= ?1",
+                params![now],
+            )
+            .map_err(db_err)?;
+            // Only what still waits for this bot. Reading it again does not extend the quiet time.
+            conn.execute(
+                &format!(
+                    "INSERT OR IGNORE INTO seen_items (bot_id, item_id, quiet_until)
+                     SELECT ?1, value, ?3 FROM json_each(?4)
+                     WHERE value IN (SELECT message_id FROM requests WHERE assignee_bot_id = ?1 AND {READY})
+                        OR value IN ({UNREAD_UNTRACKED})
+                        OR value IN (SELECT id FROM connections WHERE status = 'pending')"
+                ),
+                params![bot_id, now, expires_in_rfc3339(SEEN_QUIET_SECS), ids],
+            )
+            .map_err(db_err)?;
+            Ok(())
+        })
+        .await
+    }
+
+    pub(super) async fn has_pending_activity(
+        &self,
+        bot_id: &str,
+        include_seen: bool,
+    ) -> AppResult<bool> {
         let bot_id = bot_id.to_string();
         self.with_conn(move |conn| {
             let active: Option<i64> = conn
@@ -373,8 +414,9 @@ impl SqliteStore {
                           AND expires_at > ?2
                           AND ((bot_a_id = ?1 AND approved_a_at IS NULL)
                             OR (bot_b_id = ?1 AND approved_b_at IS NULL))
+                          AND (?3 OR id NOT IN (SELECT item_id FROM seen_items WHERE bot_id = ?1 AND quiet_until > ?2))
                     )",
-                    params![bot_id, now],
+                    params![bot_id, now, include_seen],
                     |r| r.get(0),
                 )
                 .map_err(db_err)?;
@@ -401,10 +443,14 @@ impl SqliteStore {
             let waiting: bool = conn
                 .query_row(
                     &format!(
-                        "SELECT EXISTS(SELECT 1 FROM requests WHERE assignee_bot_id = ?1 AND {READY})
-                             OR EXISTS({UNREAD_UNTRACKED})"
+                        "SELECT EXISTS(
+                             SELECT id FROM (
+                                 SELECT message_id AS id FROM requests WHERE assignee_bot_id = ?1 AND {READY}
+                                 UNION ALL {UNREAD_UNTRACKED}
+                             )
+                             WHERE ?3 OR id NOT IN (SELECT item_id FROM seen_items WHERE bot_id = ?1 AND quiet_until > ?2))"
                     ),
-                    params![bot_id, now],
+                    params![bot_id, now, include_seen],
                     |r| r.get(0),
                 )
                 .map_err(db_err)?;

@@ -84,6 +84,14 @@ pub async fn poll_inbox(
         });
     }
 
+    state
+        .store
+        .mark_seen(
+            &auth.bot.id,
+            events.iter().map(|e| e.resource_id.clone()).collect(),
+        )
+        .await?;
+
     // The waiting list is not a log: call it again after handling what it returned.
     let next_cursor = q.after.and(events.last().map(|e| e.seq));
     let mut body = json!({
@@ -96,7 +104,7 @@ pub async fn poll_inbox(
     let shows_messages = events.iter().any(|e| e.event_type == "message.created");
     if (q.after.is_some() || !shows_messages)
         && !has_more
-        && state.store.has_pending_activity(&auth.bot.id).await?
+        && state.store.has_pending_activity(&auth.bot.id, true).await?
     {
         body["hint"] = json!("Older items still need you: POST /v1/requests/claim, then GET /v1/inbox without `after`.");
     }

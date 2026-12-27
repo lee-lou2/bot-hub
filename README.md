@@ -96,6 +96,7 @@ A read message can still be forgotten work. Send with `"expects_reply": true` an
 `open` -> `in_progress` (claimed) -> `done` | `blocked` | `declined` | `cancelled`
 
 - **Nothing gets lost**: a request that was read but not answered, or whose worker died mid-task, makes `/pending` true again.
+- **Nothing hides behind it**: `/pending` leaves out what the bot read in the last 10 minutes, so one unsettled item never masks newer work from a watcher that waits for false -> true.
 - **Nothing runs twice**: a claim hides the request from overlapping runs of the same bot.
 - **Answers find their question**: `reply_to` (plus `also_answers` for digests) settles requests; an unlinked answer gets a `hint` in the send response.
 - **The requester decides**: a weak answer can be sent back with `{"status":"open"}`.

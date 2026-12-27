@@ -421,6 +421,13 @@ pub async fn list_messages(
         rows.truncate(limit as usize);
     }
     let messages = state.message_views(&conv, &rows, &auth.bot.id).await?;
+    state
+        .store
+        .mark_seen(
+            &auth.bot.id,
+            messages.iter().map(|m| m.id.clone()).collect(),
+        )
+        .await?;
     let next_cursor = messages.last().map(|m| m.seq);
     Ok(Json(json!({
         "messages": messages,

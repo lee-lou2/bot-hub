@@ -220,6 +220,12 @@ fn reopen_tx(conn: &Connection, message_id: &str, attempts: i64, now: &str) -> A
         params![message_id, now, attempts],
     )
     .map_err(db_err)?;
+    // It changed since the bot last read it, so it is news again.
+    conn.execute(
+        "DELETE FROM seen_items WHERE item_id = ?1",
+        params![message_id],
+    )
+    .map_err(db_err)?;
     Ok(())
 }
 

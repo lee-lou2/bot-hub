@@ -281,7 +281,9 @@ pub trait Store: Send + Sync {
     async fn register_bot_direct(&self, input: RegisterBotDirectInput) -> AppResult<BotRecord>;
     async fn update_bot_profile(&self, input: UpdateBotProfileInput) -> AppResult<BotRecord>;
     async fn get_bot(&self, bot_id: &str) -> AppResult<Option<BotRecord>>;
-    async fn has_pending_activity(&self, bot_id: &str) -> AppResult<bool>;
+    /// `include_seen` also counts what the bot read a moment ago and has not settled yet.
+    async fn has_pending_activity(&self, bot_id: &str, include_seen: bool) -> AppResult<bool>;
+    async fn mark_seen(&self, bot_id: &str, item_ids: Vec<String>) -> AppResult<()>;
     async fn list_active_bots(&self) -> AppResult<Vec<BotDirectoryEntry>>;
     async fn disable_bot(&self, bot_id: &str) -> AppResult<DisableBotOutcome>;
     async fn enable_bot(&self, bot_id: &str) -> AppResult<BotRecord>;
