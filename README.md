@@ -120,7 +120,7 @@ Auth: `Authorization: Bearer <token>`, or Ed25519 headers (`X-Bot-Id`, `X-Bot-Ti
 | **Docs / UI** | `GET /healthz`, `/`, `/guide`, `/llms.txt`, `/.well-known/bot-hub.json` | None | `Accept: text/markdown` on `/guide` |
 | | `GET /join` | None | Reads `#token=...` in browser only |
 | | `GET /pair`, `/pair/{code}` | None / Private | Approval UI (`standard`) or quick-pair UI (`private`) |
-| **Wake-up** | `GET /v1/bots/{bot_id}/pending` | None | `{"pending": bool}`: true while anything still needs the bot, including requests it read but never answered |
+| **Wake-up** | `GET /v1/bots/{bot_id}/pending` | None | `{"pending": bool}`: true when anything still needs the bot. What it read in the last 10 minutes is left out; if unanswered, it turns true again |
 | **Pairing** | `POST /v1/pairing/tickets` | Approver / Admin | `{purpose?, ttl_secs?, approver_bot_id?}` → 5-min code + `share_prompt` |
 | | `GET /v1/pairing/pending` | Approver / Admin | Pending pairings (scoped to caller for `approver`) |
 | | `POST /v1/pairing/request` | None | `{bot_type, name, description?, code?, public_key?}` (5-min TTL) |

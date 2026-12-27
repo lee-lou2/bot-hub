@@ -93,7 +93,7 @@ BOT_HUB_DEV_INIT=1 cargo run              # Local dev with auto-generated 0600 s
 - Keep changes minimal and scoped; do not add speculative abstractions or redundant comments (comment **why**, not **what**).
 - Add a regression test in `tests/integration.rs` for every new endpoint, permission check, or bug fix.
 - Use `Config::from_lookup` in tests instead of mutating process env vars; keep fixtures generic (no real domains, emails, bot IDs, or personal names).
-- Whatever makes `/pending` true must appear in `GET /v1/inbox` without a cursor, and reading must never settle a request. Bots that lose either lose work silently.
+- Whatever makes `/pending` true must appear in `GET /v1/inbox` without a cursor, and reading must never settle a request. What a bot has read goes quiet in `/pending` for ten minutes (`seen_items`), because many watchers only react to false -> true: a flag that stays up hides new work. Bots that lose any of these lose work silently.
 - Rolling back to a version without the `requests` table is safe for data, but answers given meanwhile settle nothing: before rolling forward again, `UPDATE requests SET status = 'cancelled' WHERE status IN ('open','in_progress','blocked')`, or bots redo that work.
 - Bots follow `work_loop` and `TRUST_RULES` in `src/routes/guide.rs` literally: change behavior and text together.
 - Keep `ENDPOINTS` in `src/routes/guide.rs` synchronized with `src/routes/mod.rs`.
