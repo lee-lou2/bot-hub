@@ -18,6 +18,9 @@ use super::{
     SqliteStore,
 };
 
+/// How long a claiming bot's requests stay out of its inbox before they are listed there too.
+const UNCLAIMED_GRACE_SECS: i64 = 600;
+
 /// Unread messages that are not tracked requests (those follow their own status). `?1` is the reader.
 pub(super) const UNREAD_UNTRACKED: &str = "SELECT m.id
     FROM conversation_members cm
@@ -560,8 +563,9 @@ impl SqliteStore {
         self.with_conn(move |conn| {
             // Mirrors `has_pending_activity`: whatever raises `/pending` must show up here. News that
             // needs nothing (approved, revoked, ...) stays for an hour and sorts after messages.
-            // A bot that claims gets requests only that way: also listing them here would let two
-            // overlapping runs work on the same one.
+            // A bot that claims gets fresh requests only that way: also listing them here would let two
+            // overlapping runs work on the same one. What it left unclaimed for a while is listed
+            // after all: some bots claim once and then go back to reading only the inbox.
             let list_requests = !takes_claims(conn, &recipient)?;
             let mut stmt = conn
                 .prepare(&format!(
@@ -573,7 +577,8 @@ impl SqliteStore {
                              SELECT 1 FROM connections WHERE id = e.resource_id AND status = 'pending' AND expires_at > ?2))
                        OR (e.event_type = 'pairing.requested' AND EXISTS(
                              SELECT 1 FROM pairing_requests WHERE id = e.resource_id AND status = 'pending' AND expires_at > ?2))
-                       OR (?5 AND e.resource_id IN (SELECT message_id FROM requests WHERE assignee_bot_id = ?1 AND {READY}))
+                       OR e.resource_id IN (SELECT message_id FROM requests WHERE assignee_bot_id = ?1 AND {READY}
+                             AND (?5 OR MAX(updated_at, COALESCE(hidden_until, updated_at)) <= ?6))
                        OR e.resource_id IN ({UNREAD_UNTRACKED})
                      )
                      ORDER BY e.event_type != 'message.created', e.seq ASC
@@ -582,7 +587,14 @@ impl SqliteStore {
                 .map_err(db_err)?;
             let rows = stmt
                 .query_map(
-                    params![recipient, now_rfc3339(), expires_in_rfc3339(-3600), limit, list_requests],
+                    params![
+                        recipient,
+                        now_rfc3339(),
+                        expires_in_rfc3339(-3600),
+                        limit,
+                        list_requests,
+                        expires_in_rfc3339(-UNCLAIMED_GRACE_SECS)
+                    ],
                     row_inbox_event,
                 )
                 .map_err(db_err)?
