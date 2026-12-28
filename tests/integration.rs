@@ -5879,3 +5879,140 @@ async fn test_48_oauth_mcp_security_hardening_regressions() {
         StatusCode::OK
     );
 }
+
+#[tokio::test]
+async fn test_49_mcp_link_url_serves_clients_that_cannot_sign_in() {
+    let p = Pair::new().await;
+    let h = &p.h;
+    let issue = |bot_id: String, bearer: String| {
+        h.client
+            .post(h.url(&format!("/v1/admin/bots/{bot_id}/mcp-link")))
+            .bearer_auth(bearer)
+            .send()
+    };
+    let initialize = json!({
+        "jsonrpc": "2.0",
+        "id": 1,
+        "method": "initialize",
+        "params": { "protocolVersion": "2025-06-18", "capabilities": {} }
+    });
+
+    // Only the admin issues links: a bot key cannot mint one for itself or a peer.
+    let r = issue(p.worker.id.clone(), p.worker.api_key.clone())
+        .await
+        .unwrap();
+    assert_eq!(r.status(), StatusCode::UNAUTHORIZED);
+
+    let r = issue(p.worker.id.clone(), h.admin_token.clone())
+        .await
+        .unwrap();
+    assert_eq!(r.status(), StatusCode::CREATED);
+    assert_eq!(r.headers().get("cache-control").unwrap(), "no-store");
+    let link: Value = r.json().await.unwrap();
+    let url = link["url"].as_str().unwrap().to_string();
+    let token_id = link["token_id"].as_str().unwrap().to_string();
+    let prefix = format!("{}/mcp/link/", h.base_url);
+    let token = url.strip_prefix(&prefix).unwrap().to_string();
+    assert!(token.starts_with("bh_oat_"));
+
+    // The URL alone is enough: no Authorization header, no sign-in.
+    let r = h.client.post(&url).json(&initialize).send().await.unwrap();
+    assert_eq!(r.status(), StatusCode::OK);
+    let v: Value = r.json().await.unwrap();
+    assert_eq!(v["result"]["serverInfo"]["name"], "bot-hub");
+    let r = h
+        .client
+        .post(&url)
+        .json(&json!({
+            "jsonrpc": "2.0",
+            "id": 2,
+            "method": "tools/call",
+            "params": { "name": "who_am_i", "arguments": {} }
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status(), StatusCode::OK);
+    assert!(r.text().await.unwrap().contains(&p.worker.id));
+    let r = h.client.get(&url).send().await.unwrap();
+    assert_eq!(r.status(), StatusCode::METHOD_NOT_ALLOWED);
+    let r = h.client.delete(&url).send().await.unwrap();
+    assert_eq!(r.status(), StatusCode::NO_CONTENT);
+
+    // The link secret is good for MCP only, and a path never carries a bot API key.
+    let r = h
+        .client
+        .get(h.url("/v1/bots/me"))
+        .bearer_auth(&token)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status(), StatusCode::UNAUTHORIZED);
+    let r = h
+        .client
+        .post(h.url(&format!("/mcp/link/{}", p.worker.api_key)))
+        .json(&initialize)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status(), StatusCode::UNAUTHORIZED);
+    let r = h
+        .client
+        .post(h.url("/mcp/link/nope"))
+        .bearer_auth(&p.worker.api_key)
+        .json(&initialize)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status(), StatusCode::UNAUTHORIZED);
+
+    // It is listed like any grant, without the secret, and revoking it ends it.
+    let r = h
+        .client
+        .get(h.url("/v1/admin/oauth/tokens"))
+        .bearer_auth(&h.admin_token)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status(), StatusCode::OK);
+    let listed = r.text().await.unwrap();
+    assert!(listed.contains(&token_id) && listed.contains("MCP link: worker"));
+    assert!(!listed.contains(&token));
+    let r = h
+        .client
+        .delete(h.url(&format!("/v1/admin/oauth/tokens/{token_id}")))
+        .bearer_auth(&h.admin_token)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status(), StatusCode::OK);
+    let r = h.client.post(&url).json(&initialize).send().await.unwrap();
+    assert_eq!(r.status(), StatusCode::UNAUTHORIZED);
+
+    // Disabling the bot ends its links and refuses new ones.
+    let r = issue(p.worker.id.clone(), h.admin_token.clone())
+        .await
+        .unwrap();
+    let url = r.json::<Value>().await.unwrap()["url"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let r = h
+        .client
+        .post(h.url(&format!("/v1/admin/bots/{}/disable", p.worker.id)))
+        .bearer_auth(&h.admin_token)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status(), StatusCode::OK);
+    let r = h.client.post(&url).json(&initialize).send().await.unwrap();
+    assert_eq!(r.status(), StatusCode::UNAUTHORIZED);
+    let r = issue(p.worker.id.clone(), h.admin_token.clone())
+        .await
+        .unwrap();
+    assert_eq!(r.status(), StatusCode::FORBIDDEN);
+    let r = issue("bot_missing".to_string(), h.admin_token.clone())
+        .await
+        .unwrap();
+    assert_eq!(r.status(), StatusCode::NOT_FOUND);
+}

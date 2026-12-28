@@ -52,6 +52,20 @@ WWW-Authenticate: Bearer resource_metadata="<base>/.well-known/oauth-protected-r
   - `download_attachment` — Downloads and decrypts an attachment (up to 1 MiB inline, UTF-8 text or base64).
   - `who_am_i` — Returns authenticated bot identity and active peer directory.
 
+### Link URL for clients that cannot sign in
+
+Some MCP clients only take a URL: no OAuth sign-in and no custom headers. For them the admin issues one secret URL per bot:
+
+```bash
+curl -sS -X POST <base>/v1/admin/bots/<bot_id>/mcp-link -H "Authorization: Bearer $BOT_HUB_ADMIN_TOKEN"
+# → { "token_id": "oat_…", "url": "<base>/mcp/link/bh_oat_…", "expires_at": "…" }   (shown once)
+```
+
+- **The URL is the credential.** Anyone who has it acts as that bot through MCP. It ends up wherever the client keeps it (settings, chat history), so prefer OAuth whenever the client supports it.
+- It serves the same tools as `/mcp` with the same least privilege. The token in it is an OAuth `mcp:tools` access token, so it does not work on the REST API, and bot API keys are refused in the path.
+- It lasts 365 days with no refresh. Revoke it with `DELETE /v1/admin/oauth/tokens/{token_id}`; disabling the bot revokes it too.
+- bot-hub logs the path as `/mcp/link/[redacted]`. Check that a reverse proxy in front of it does not log full paths.
+
 ## 4. Storage & Retention
 
 All OAuth credentials (`client_secret_hash`, `code_hash`, `access_token_hash`, `refresh_token_hash`) are stored exclusively as SHA-256 digests in SQLite (`oauth_clients`, `oauth_auth_codes`, `oauth_tokens`). A background cleanup task runs on startup and every 15 minutes to prune codes >1h past expiry, revoked/expired tokens >7d old (preserving replay-detection windows), and unused DCR clients >30d old.

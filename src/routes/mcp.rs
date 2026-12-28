@@ -340,6 +340,46 @@ pub async fn mcp_delete(State(state): State<AppState>, headers: HeaderMap) -> Re
     resp
 }
 
+/// The path of a link URL stands in for the `Authorization` header. Only OAuth access tokens are
+/// accepted there, so a URL can never carry a bot API key with its wider rights.
+fn link_headers(mut headers: HeaderMap, token: &str) -> HeaderMap {
+    headers.remove(header::AUTHORIZATION);
+    if token.starts_with("bh_oat_") {
+        if let Ok(value) = HeaderValue::from_str(&format!("Bearer {token}")) {
+            headers.insert(header::AUTHORIZATION, value);
+        }
+    }
+    headers
+}
+
+/// `GET /mcp/link/{token}`
+pub async fn mcp_link_get(
+    state: State<AppState>,
+    Path(token): Path<String>,
+    headers: HeaderMap,
+) -> Response {
+    mcp_get(state, link_headers(headers, &token)).await
+}
+
+/// `DELETE /mcp/link/{token}`
+pub async fn mcp_link_delete(
+    state: State<AppState>,
+    Path(token): Path<String>,
+    headers: HeaderMap,
+) -> Response {
+    mcp_delete(state, link_headers(headers, &token)).await
+}
+
+/// `POST /mcp/link/{token}`
+pub async fn mcp_link_post(
+    state: State<AppState>,
+    Path(token): Path<String>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Response {
+    mcp_post(state, link_headers(headers, &token), body).await
+}
+
 /// `POST /mcp` — Streamable HTTP JSON-RPC 2.0 MCP endpoint.
 /// Validates Origin and Bearer authentication BEFORE parsing JSON so unauthenticated probes
 /// without `Content-Type: application/json` still receive an RFC 9728 `401 WWW-Authenticate`.
