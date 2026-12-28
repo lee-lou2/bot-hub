@@ -257,12 +257,15 @@ pub fn build_router(state: AppState) -> Router {
         .with_state(state)
 }
 
-/// The request URI as it may appear in logs: the path of an MCP link URL is a credential.
+/// The request URI as it may appear in logs. An MCP link URL is a credential, and clients repeat
+/// it elsewhere (discovery probes under `/.well-known/…`, a `resource=` query, a doubled slash), so
+/// everything from a link path or an access token onwards is dropped wherever it shows up.
 fn loggable_uri(uri: &Uri) -> String {
-    if uri.path().starts_with("/mcp/link/") {
-        "/mcp/link/[redacted]".to_string()
-    } else {
-        uri.to_string()
+    let raw = uri.to_string();
+    let after_link = raw.find("/mcp/link/").map(|i| i + "/mcp/link/".len());
+    match after_link.into_iter().chain(raw.find("bh_oat_")).min() {
+        Some(cut) => format!("{}[redacted]", &raw[..cut]),
+        None => raw,
     }
 }
 
@@ -382,8 +385,17 @@ mod tests {
 
     #[test]
     fn link_urls_never_reach_the_log() {
-        let link = Uri::from_static("/mcp/link/bh_oat_secret?x=1");
-        assert_eq!(loggable_uri(&link), "/mcp/link/[redacted]");
+        for uri in [
+            "/mcp/link/bh_oat_secret?x=1",
+            "/mcp/link/secret",
+            "//mcp/link/bh_oat_secret",
+            "/.well-known/oauth-protected-resource/mcp/link/bh_oat_secret",
+            "/oauth/authorize?resource=https%3A%2F%2Fhub%2Fmcp%2Flink%2Fbh_oat_secret&state=1",
+        ] {
+            let logged = loggable_uri(&Uri::from_static(uri));
+            assert!(!logged.contains("secret"), "{logged}");
+            assert!(logged.ends_with("[redacted]"), "{logged}");
+        }
         assert_eq!(loggable_uri(&Uri::from_static("/mcp?x=1")), "/mcp?x=1");
     }
 }
