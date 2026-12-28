@@ -30,11 +30,11 @@ use crate::{
     store::{
         ApproveOutcome, ApprovePairingInput, ApprovePairingOutcome, ClaimOutcome,
         ClaimPairingOutcome, CreateApiKeyInput, CreateConnectionInput, CreateInviteInput,
-        CreateMcpLinkInput, CreateOAuthAuthCodeInput, CreateOAuthClientInput,
-        CreatePairingRequestInput, CreatePairingTicketInput, CreateUploadSessionInput,
-        DisableBotOutcome, ExchangeAuthCodeInput, ExchangeAuthCodeOutcome, ExpiredMediaCleanup,
-        InsertAttachmentInput, InsertMessageInput, InsertMessageOutcome, ListRequestsFilter,
-        MediaStorageUsage, RegisterBotDirectInput, RegisterBotInput, RotateOAuthTokenInput, Store,
+        CreateOAuthAuthCodeInput, CreateOAuthClientInput, CreatePairingRequestInput,
+        CreatePairingTicketInput, CreateUploadSessionInput, DisableBotOutcome,
+        ExchangeAuthCodeInput, ExchangeAuthCodeOutcome, ExpiredMediaCleanup, InsertAttachmentInput,
+        InsertMessageInput, InsertMessageOutcome, ListRequestsFilter, MediaStorageUsage,
+        RegisterBotDirectInput, RegisterBotInput, RotateOAuthTokenInput, Store,
         UpdateBotProfileInput, UpdateRequestInput,
     },
 };
@@ -593,9 +593,6 @@ impl Store for SqliteStore {
     }
     async fn get_oauth_client(&self, client_id: &str) -> AppResult<Option<OAuthClientRecord>> {
         SqliteStore::get_oauth_client(self, client_id).await
-    }
-    async fn create_mcp_link(&self, input: CreateMcpLinkInput) -> AppResult<()> {
-        SqliteStore::create_mcp_link(self, input).await
     }
     async fn create_oauth_auth_code(&self, input: CreateOAuthAuthCodeInput) -> AppResult<()> {
         SqliteStore::create_oauth_auth_code(self, input).await

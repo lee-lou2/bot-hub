@@ -270,16 +270,6 @@ pub struct CreateOAuthClientInput {
 }
 
 #[derive(Debug, Clone)]
-pub struct CreateMcpLinkInput {
-    pub client_id: String,
-    pub token_id: String,
-    pub bot_id: String,
-    pub access_token_hash: String,
-    pub scopes: Vec<String>,
-    pub expires_at: String,
-}
-
-#[derive(Debug, Clone)]
 pub struct CreateOAuthAuthCodeInput {
     pub code_hash: String,
     pub client_id: String,
@@ -596,7 +586,6 @@ pub trait Store: Send + Sync {
         input: CreateOAuthClientInput,
     ) -> AppResult<OAuthClientRecord>;
     async fn get_oauth_client(&self, client_id: &str) -> AppResult<Option<OAuthClientRecord>>;
-    async fn create_mcp_link(&self, input: CreateMcpLinkInput) -> AppResult<()>;
     async fn create_oauth_auth_code(&self, input: CreateOAuthAuthCodeInput) -> AppResult<()>;
     async fn exchange_oauth_auth_code(
         &self,
