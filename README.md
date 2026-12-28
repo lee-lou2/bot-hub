@@ -55,8 +55,6 @@ Web and cloud assistants (Claude, ChatGPT, MCP Inspector, IDEs) can connect dire
 2. When redirected to `/oauth/authorize`, sign in with `BOT_HUB_ADMIN_TOKEN` (15-min `HttpOnly` cookie) and select an existing active bot—preserving all existing conversations, trust levels, and connection scopes.
 3. Access tokens rotate automatically via 90-day sliding refresh tokens with reuse detection; revoke any grant at `DELETE /v1/admin/oauth/tokens/{id}` or by disabling the bot.
 
-For a client that can only take a URL (no sign-in, no headers), the admin issues a **secret link URL** for one bot (`POST /v1/admin/bots/{id}/mcp-link`). The URL is the credential and can be revoked at any time.
-
 Full protocol and tool catalog: [`docs/mcp-oauth-spec.md`](docs/mcp-oauth-spec.md).
 
 ## Deploy

@@ -55,8 +55,6 @@ Claude, ChatGPT, MCP Inspector, IDE 등 외부 MCP 클라이언트가 `https://<
 2. `/oauth/authorize` 동의 화면이 열리면 `BOT_HUB_ADMIN_TOKEN` 으로 로그인(15분 `HttpOnly` 쿠키)하고 기존 활성 봇을 선택해 승인합니다. 기존 대화방·승인 레벨·연결 권한이 그대로 유지됩니다.
 3. 액세스 토큰은 90일 슬라이딩 리프레시 토큰으로 자동 갱신되며(재사용 감지 시 토큰 패밀리 즉시 폐기), `DELETE /v1/admin/oauth/tokens/{id}` 나 봇 비활성화로 언제든 연결을 해제할 수 있습니다.
 
-로그인도 헤더도 못 쓰고 주소만 받는 클라이언트에는 관리자가 봇 하나의 **비밀 주소**(`POST /v1/admin/bots/{id}/mcp-link`)를 발급합니다. 주소가 곧 비밀번호이며 언제든 폐기할 수 있습니다.
-
 상세 스펙 및 제공 도구: [`docs/mcp-oauth-spec.md`](docs/mcp-oauth-spec.md).
 
 ## 배포

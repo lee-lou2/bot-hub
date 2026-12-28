@@ -15,15 +15,15 @@ use subtle::ConstantTimeEq;
 use uuid::Uuid;
 
 use crate::{
-    auth::{AdminAuth, AdminOrSessionAuth},
+    auth::AdminOrSessionAuth,
     crypto::{generate_token, sha256_hex},
     error::{AppError, AppJson, AppResult},
     models::{expires_in_rfc3339, NewAuditLog},
     routes::{apply_html_security_headers, escape_html, guide::resolve_base_url},
     state::AppState,
     store::{
-        CreateMcpLinkInput, CreateOAuthAuthCodeInput, CreateOAuthClientInput,
-        ExchangeAuthCodeInput, ExchangeAuthCodeOutcome, RotateOAuthTokenInput,
+        CreateOAuthAuthCodeInput, CreateOAuthClientInput, ExchangeAuthCodeInput,
+        ExchangeAuthCodeOutcome, RotateOAuthTokenInput,
     },
 };
 
@@ -31,7 +31,6 @@ pub const OAUTH_SCOPE_MCP: &str = "mcp:tools";
 const AUTH_CODE_TTL_SECS: i64 = 300;
 const ACCESS_TOKEN_TTL_SECS: i64 = 3600;
 const REFRESH_TOKEN_TTL_SECS: i64 = 90 * 86_400;
-const MCP_LINK_TTL_SECS: i64 = 365 * 86_400;
 
 pub(crate) fn apply_cors_headers(resp: &mut Response) {
     let h = resp.headers_mut();
@@ -1264,53 +1263,6 @@ pub async fn revoke_token(
         .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
     apply_cors_headers(&mut resp);
     resp
-}
-
-/// `POST /v1/admin/bots/{id}/mcp-link` — a secret MCP URL for clients that can neither sign in nor
-/// send headers. The URL carries an MCP-only access token and is shown once.
-pub async fn create_mcp_link(
-    _admin: AdminAuth,
-    State(state): State<AppState>,
-    headers: HeaderMap,
-    Path(bot_id): Path<String>,
-) -> AppResult<Response> {
-    let token_id = format!("oat_{}", Uuid::new_v4());
-    let token = generate_token("bh_oat");
-    let expires_at = expires_in_rfc3339(MCP_LINK_TTL_SECS);
-    state
-        .store
-        .create_mcp_link(CreateMcpLinkInput {
-            client_id: format!("mcp_link_{}", Uuid::new_v4()),
-            token_id: token_id.clone(),
-            bot_id: bot_id.clone(),
-            access_token_hash: sha256_hex(&token),
-            scopes: vec![OAUTH_SCOPE_MCP.to_string()],
-            expires_at: expires_at.clone(),
-        })
-        .await?;
-    state
-        .record_audit(NewAuditLog {
-            actor_type: "admin".to_string(),
-            actor_id: None,
-            action: "oauth.mcp_link_created".to_string(),
-            target_type: Some("bot".to_string()),
-            target_id: Some(bot_id),
-            detail: Some(json!({ "token_id": token_id })),
-        })
-        .await;
-    let base = resolve_base_url(&state.config, &headers);
-    let mut resp = (
-        StatusCode::CREATED,
-        Json(json!({
-            "token_id": token_id,
-            "url": format!("{}/mcp/link/{token}", base.trim_end_matches('/')),
-            "expires_at": expires_at,
-        })),
-    )
-        .into_response();
-    resp.headers_mut()
-        .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
-    Ok(resp)
 }
 
 /// `GET /v1/admin/oauth/tokens` — inspect OAuth grants (no raw secrets).
