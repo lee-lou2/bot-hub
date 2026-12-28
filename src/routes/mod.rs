@@ -222,7 +222,8 @@ pub fn build_router(state: AppState) -> Router {
             post(mcp::mcp_post)
                 .get(mcp::mcp_get)
                 .delete(mcp::mcp_delete)
-                .options(mcp::mcp_options),
+                .options(mcp::mcp_options)
+                .layer(DefaultBodyLimit::max(max_body.max(2 * 1024 * 1024))),
         )
         .route("/join", get(guide::join_page))
         .route("/pair", get(pairing::pair_dispatch))

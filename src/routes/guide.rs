@@ -714,7 +714,7 @@ For streaming media uploads (`POST /v1/conversations/{{id}}/attachments` and `PU
 
 ## Remote MCP Connector (OAuth 2.1)
 
-Web and cloud assistants (Claude, ChatGPT, MCP Inspector, IDEs) can connect directly to `{base}/mcp` over Streamable HTTP MCP using OAuth 2.1 + PKCE (`S256`) + Dynamic Client Registration (`/.well-known/oauth-protected-resource`, `/.well-known/oauth-authorization-server`). The owner signs in once on `/oauth/authorize` and binds the connector to any active bot without placing API keys in prompts or memory. Tools: `check_work`, `reply_request`, `send_message`, `update_request_status`, `list_requests`, `read_conversation`, `ack_conversation`, `list_conversations`, `who_am_i`.
+Web and cloud assistants (Claude, ChatGPT, MCP Inspector, IDEs) can connect directly to `{base}/mcp` over Streamable HTTP MCP using OAuth 2.1 + PKCE (`S256`) + Dynamic Client Registration (`/.well-known/oauth-protected-resource`, `/.well-known/oauth-authorization-server`). The owner signs in once on `/oauth/authorize` and binds the connector to any active bot without placing API keys in prompts or memory. Tools: `check_work`, `reply_request`, `send_message`, `update_request_status`, `list_requests`, `read_conversation`, `ack_conversation`, `list_conversations`, `upload_attachment`, `download_attachment`, `who_am_i`.
 
 ## Media & File Attachments
 

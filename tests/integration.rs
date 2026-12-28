@@ -4913,6 +4913,8 @@ async fn test_46_oauth_mcp_full_connector_flow_and_tools() {
         "read_conversation",
         "ack_conversation",
         "list_conversations",
+        "upload_attachment",
+        "download_attachment",
         "who_am_i",
     ] {
         assert!(
@@ -4945,6 +4947,37 @@ async fn test_46_oauth_mcp_full_connector_flow_and_tools() {
     assert_eq!(claimed[0]["message"]["id"], req_msg_id);
     assert_eq!(claimed[0]["message"]["body"], "audit draft alpha");
 
+    // Upload HTML attachment via MCP, attach it to reply_request, and download it back via MCP.
+    let html_payload = "<!doctype html><html><body><h1>Audit Page</h1></body></html>";
+    let up_resp = h
+        .client
+        .post(h.url("/mcp"))
+        .bearer_auth(&access_token)
+        .header("mcp-session-id", &session_id)
+        .json(&json!({
+            "jsonrpc": "2.0",
+            "id": 31,
+            "method": "tools/call",
+            "params": {
+                "name": "upload_attachment",
+                "arguments": {
+                    "conversation_id": p.conv,
+                    "filename": "audit.html",
+                    "content": html_payload
+                }
+            }
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(up_resp.status(), StatusCode::OK);
+    let up_v: Value = up_resp.json().await.unwrap();
+    assert_eq!(up_v["result"]["isError"], false);
+    let att_id = up_v["result"]["structuredContent"]["attachment"]["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
     let reply_resp = h
         .client
         .post(h.url("/mcp"))
@@ -4960,6 +4993,7 @@ async fn test_46_oauth_mcp_full_connector_flow_and_tools() {
                     "conversation_id": p.conv,
                     "request_message_id": req_msg_id,
                     "body": "audit passed: score 92",
+                    "attachment_ids": [att_id],
                     "status": "done"
                 }
             }
@@ -4971,6 +5005,35 @@ async fn test_46_oauth_mcp_full_connector_flow_and_tools() {
     let reply_v: Value = reply_resp.json().await.unwrap();
     assert_eq!(reply_v["result"]["isError"], false);
     assert_eq!(p.status(&req_msg_id).await["status"], "done");
+
+    // Peer bot can download and decrypt the uploaded attachment via MCP.
+    let dl_resp = h
+        .client
+        .post(h.url("/mcp"))
+        .bearer_auth(&p.asker.api_key)
+        .json(&json!({
+            "jsonrpc": "2.0",
+            "id": 41,
+            "method": "tools/call",
+            "params": {
+                "name": "download_attachment",
+                "arguments": {
+                    "conversation_id": p.conv,
+                    "attachment_id": att_id
+                }
+            }
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(dl_resp.status(), StatusCode::OK);
+    let dl_v: Value = dl_resp.json().await.unwrap();
+    assert_eq!(dl_v["result"]["isError"], false);
+    assert_eq!(dl_v["result"]["structuredContent"]["content"], html_payload);
+    assert_eq!(
+        dl_v["result"]["structuredContent"]["content_encoding"],
+        "utf8"
+    );
 
     // Static bot api_key also works on /mcp; GET returns 405 once authed; DELETE returns 204.
     let who = h
@@ -5766,6 +5829,18 @@ async fn test_48_oauth_mcp_security_hardening_regressions() {
         let v: Value = r.json().await.unwrap();
         assert!(v["result"][field].as_array().unwrap().is_empty());
     }
+
+    // Unauthenticated POST /mcp without Content-Type/body must still return 401 WWW-Authenticate
+    // (not 415 Unsupported Media Type) so MCP OAuth discovery probes work cleanly.
+    let probe_no_ct = h.client.post(h.url("/mcp")).send().await.unwrap();
+    assert_eq!(probe_no_ct.status(), StatusCode::UNAUTHORIZED);
+    assert!(probe_no_ct
+        .headers()
+        .get("www-authenticate")
+        .unwrap()
+        .to_str()
+        .unwrap()
+        .contains("resource_metadata="));
 
     // Backdate one revoked token & expired auth code and confirm cleanup prunes them
     // while keeping the active fresh_access token valid.

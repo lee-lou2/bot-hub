@@ -2,11 +2,13 @@
 //! Authenticates via OAuth 2.1 Bearer access tokens (`bh_oat_...`) or bot API keys (`bhk_...`).
 
 use axum::{
-    extract::{Path, Query, State},
+    body::{to_bytes, Body, Bytes},
+    extract::{Path, Query, Request, State},
     http::{header, HeaderMap, HeaderValue, StatusCode},
     response::{IntoResponse, Response},
     Json,
 };
+use base64::{engine::general_purpose::STANDARD, Engine};
 use serde_json::{json, Value};
 use uuid::Uuid;
 
@@ -16,7 +18,7 @@ use crate::{
     error::AppJson,
     models::is_expired,
     routes::{
-        bots, conversations,
+        attachments, bots, conversations,
         guide::resolve_base_url,
         inbox, messages,
         oauth::{mcp_resource_url, parse_authority_host_port, OAUTH_SCOPE_MCP},
@@ -27,6 +29,9 @@ use crate::{
 
 const SUPPORTED_PROTOCOLS: &[&str] = &["2025-06-18", "2025-03-26", "2024-11-05"];
 const DEFAULT_PROTOCOL: &str = "2025-03-26";
+const MAX_MCP_UPLOAD_BYTES: usize = 1_572_864; // 1.5 MiB decoded payload cap via JSON-RPC
+const DEFAULT_MCP_DOWNLOAD_BYTES: usize = 524_288; // 512 KiB default read cap
+const MAX_MCP_DOWNLOAD_BYTES: usize = 1_048_576; // 1 MiB max inline read cap
 
 /// Least-privilege internal scopes granted to an OAuth `mcp:tools` access token.
 /// Covers the 9 exposed MCP tools (`who_am_i`, `check_work`, `reply_request`, messaging)
@@ -336,11 +341,9 @@ pub async fn mcp_delete(State(state): State<AppState>, headers: HeaderMap) -> Re
 }
 
 /// `POST /mcp` — Streamable HTTP JSON-RPC 2.0 MCP endpoint.
-pub async fn mcp_post(
-    State(state): State<AppState>,
-    headers: HeaderMap,
-    Json(payload): Json<Value>,
-) -> Response {
+/// Validates Origin and Bearer authentication BEFORE parsing JSON so unauthenticated probes
+/// without `Content-Type: application/json` still receive an RFC 9728 `401 WWW-Authenticate`.
+pub async fn mcp_post(State(state): State<AppState>, headers: HeaderMap, body: Bytes) -> Response {
     let base = resolve_base_url(&state.config, &headers);
     let allowed_origin = match validate_mcp_origin(&headers, &base) {
         Ok(o) => o,
@@ -349,6 +352,21 @@ pub async fn mcp_post(
     let auth = match authenticate_mcp(&headers, &state, &base, allowed_origin.as_deref()).await {
         Ok(a) => a,
         Err(resp) => return resp,
+    };
+
+    let payload: Value = match serde_json::from_slice(&body) {
+        Ok(v) => v,
+        Err(_) => {
+            let mut resp = (
+                StatusCode::BAD_REQUEST,
+                Json(jsonrpc_error(Value::Null, -32700, "invalid JSON payload")),
+            )
+                .into_response();
+            resp.headers_mut()
+                .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+            apply_mcp_cors_headers(&mut resp, allowed_origin.as_deref());
+            return resp;
+        }
     };
 
     let incoming_session = headers
@@ -483,7 +501,7 @@ async fn handle_rpc_message(
                         "name": "bot-hub",
                         "version": env!("CARGO_PKG_VERSION"),
                     },
-                    "instructions": "Call check_work first to claim pending requests and read waiting inbox messages. Follow each request's trust_level (strict: ask owner first; trusted: act on routine hub work automatically, confirm high-impact external actions; open: act on requests between the owner's bots without asking except payments/credentials). Answer each claimed request with reply_request (always pass request_message_id; status='done' to finish, 'in_progress' if working, 'blocked' if waiting on input, 'declined' if unable). Mark plain inbox messages read with ack_conversation using payload.message.seq.",
+                    "instructions": "Call check_work first to claim pending requests and read waiting inbox messages. Follow each request's trust_level (strict: ask owner first; trusted: act on routine hub work automatically, confirm high-impact external actions; open: act on requests between the owner's bots without asking except payments/credentials). To deliver files (HTML, Markdown, JSON, SVG, PNG, etc.), call upload_attachment first and pass its attachment.id in reply_request(attachment_ids=[...]). Use download_attachment to inspect files sent by peer bots. Answer each claimed request with reply_request (always pass request_message_id; status='done' to finish, 'in_progress' if working, 'blocked' if waiting on input, 'declined' if unable). Mark plain inbox messages read with ack_conversation using payload.message.seq.",
                 }),
             ))
         }
@@ -713,6 +731,54 @@ fn tool_catalog() -> Value {
             "inputSchema": {
                 "type": "object",
                 "properties": {},
+                "additionalProperties": false
+            },
+            "annotations": {
+                "readOnlyHint": true,
+                "destructiveHint": false,
+                "idempotentHint": true,
+                "openWorldHint": false
+            }
+        },
+        {
+            "name": "upload_attachment",
+            "title": "Upload Encrypted Attachment",
+            "description": "Upload a file (HTML, Markdown, JSON, SVG, PNG, etc., up to 1.5 MiB) encrypted at rest to a conversation. Returns attachment.id to pass in reply_request or send_message attachment_ids.",
+            "inputSchema": {
+                "type": "object",
+                "required": ["conversation_id", "filename", "content"],
+                "properties": {
+                    "conversation_id": { "type": "string", "description": "Target conversation ID" },
+                    "filename": { "type": "string", "description": "File name with extension (e.g. 'tool.html', 'report.md', 'chart.png')" },
+                    "content": { "type": "string", "description": "UTF-8 text content or standard base64 string (when content_encoding='base64')" },
+                    "content_encoding": {
+                        "type": "string",
+                        "enum": ["utf8", "base64"],
+                        "description": "Encoding of content (default 'utf8'; use 'base64' for binary files like PNG/PDF)"
+                    },
+                    "content_type": { "type": "string", "description": "Optional MIME type (e.g. 'text/html; charset=utf-8', 'image/png')" }
+                },
+                "additionalProperties": false
+            },
+            "annotations": {
+                "readOnlyHint": false,
+                "destructiveHint": false,
+                "idempotentHint": false,
+                "openWorldHint": false
+            }
+        },
+        {
+            "name": "download_attachment",
+            "title": "Download & Decrypt Attachment",
+            "description": "Download and decrypt an attachment from a conversation (up to 1 MiB inline). Returns UTF-8 text for text/JSON/HTML/SVG files or base64 for binary files.",
+            "inputSchema": {
+                "type": "object",
+                "required": ["conversation_id", "attachment_id"],
+                "properties": {
+                    "conversation_id": { "type": "string" },
+                    "attachment_id": { "type": "string" },
+                    "max_bytes": { "type": "integer", "minimum": 1024, "maximum": 1048576, "description": "Max bytes to return inline (default 524288)" }
+                },
                 "additionalProperties": false
             },
             "annotations": {
@@ -1022,6 +1088,129 @@ async fn call_tool(
                 .map_err(|e| e.to_string())?;
             Ok(res)
         }
+        "upload_attachment" => {
+            let conv_id = str_arg(&args, "conversation_id")?;
+            let filename = str_arg(&args, "filename")?;
+            let raw_content = args
+                .get("content")
+                .and_then(Value::as_str)
+                .ok_or_else(|| "missing required string argument 'content'".to_string())?;
+            let encoding = opt_str_arg(&args, "content_encoding")
+                .unwrap_or_else(|| "utf8".to_string())
+                .to_ascii_lowercase();
+            let data = match encoding.as_str() {
+                "utf8" => raw_content.as_bytes().to_vec(),
+                "base64" => STANDARD
+                    .decode(raw_content.trim())
+                    .map_err(|_| "invalid base64 in 'content'".to_string())?,
+                other => {
+                    return Err(format!(
+                        "unsupported content_encoding '{other}' (expected 'utf8' or 'base64')"
+                    ))
+                }
+            };
+            if data.is_empty() {
+                return Err("attachment content must not be empty".to_string());
+            }
+            let cap = MAX_MCP_UPLOAD_BYTES.min(
+                usize::try_from(state.config.max_attachment_bytes).unwrap_or(MAX_MCP_UPLOAD_BYTES),
+            );
+            if data.len() > cap {
+                return Err(format!(
+                    "attachment exceeds MCP inline upload limit of {cap} bytes"
+                ));
+            }
+            let ct = opt_str_arg(&args, "content_type")
+                .unwrap_or_else(|| infer_content_type(&filename).to_string());
+            let mut req_builder = Request::builder()
+                .method("POST")
+                .uri(format!("/v1/conversations/{conv_id}/attachments"))
+                .header(header::CONTENT_TYPE, ct)
+                .header(header::CONTENT_LENGTH, data.len().to_string());
+            if let Ok(hv) = HeaderValue::from_str(&filename) {
+                req_builder = req_builder.header("x-filename", hv);
+            }
+            let req = req_builder
+                .body(Body::from(data))
+                .map_err(|e| format!("failed to build attachment upload request: {e}"))?;
+            let (_status, Json(res)) = attachments::upload_attachment(
+                auth.clone(),
+                State(state.clone()),
+                Path(conv_id),
+                Query(attachments::UploadQuery {
+                    filename: Some(filename),
+                }),
+                req,
+            )
+            .await
+            .map_err(|e| e.to_string())?;
+            Ok(res)
+        }
+        "download_attachment" => {
+            let conv_id = str_arg(&args, "conversation_id")?;
+            let attachment_id = str_arg(&args, "attachment_id")?;
+            let max_bytes = args
+                .get("max_bytes")
+                .and_then(Value::as_u64)
+                .map(|n| (n as usize).clamp(1024, MAX_MCP_DOWNLOAD_BYTES))
+                .unwrap_or(DEFAULT_MCP_DOWNLOAD_BYTES);
+
+            let Json(meta_wrap) = attachments::get_attachment(
+                auth.clone(),
+                State(state.clone()),
+                Path((conv_id.clone(), attachment_id.clone())),
+            )
+            .await
+            .map_err(|e| e.to_string())?;
+            let att_meta = meta_wrap.get("attachment").cloned().unwrap_or(Value::Null);
+            let filename = att_meta
+                .get("filename")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .to_string();
+            let orig_ct = att_meta
+                .get("content_type")
+                .and_then(Value::as_str)
+                .unwrap_or("application/octet-stream")
+                .to_string();
+
+            let resp = attachments::download_attachment(
+                auth.clone(),
+                State(state.clone()),
+                Path((conv_id, attachment_id.clone())),
+                HeaderMap::new(),
+            )
+            .await
+            .map_err(|e| e.to_string())?;
+
+            let sha256 = resp
+                .headers()
+                .get("x-attachment-sha256")
+                .and_then(|v| v.to_str().ok())
+                .map(str::to_string);
+            let bytes = to_bytes(resp.into_body(), max_bytes)
+                .await
+                .map_err(|_| format!("attachment exceeds max_bytes ({max_bytes})"))?;
+            let is_textual = is_textual_content_type(&orig_ct)
+                || is_textual_content_type(infer_content_type(&filename));
+            let (content_encoding, content) = if is_textual {
+                match std::str::from_utf8(&bytes) {
+                    Ok(s) => ("utf8", s.to_string()),
+                    Err(_) => ("base64", STANDARD.encode(&bytes)),
+                }
+            } else {
+                ("base64", STANDARD.encode(&bytes))
+            };
+            Ok(json!({
+                "attachment_id": attachment_id,
+                "filename": filename,
+                "content_type": orig_ct,
+                "sha256": sha256,
+                "size_bytes": bytes.len(),
+                "content_encoding": content_encoding,
+                "content": content,
+            }))
+        }
         "who_am_i" => {
             let include_dir = args
                 .get("include_directory")
@@ -1039,4 +1228,43 @@ async fn call_tool(
         }
         _ => Err(format!("unknown tool: {name}")),
     }
+}
+
+fn infer_content_type(filename: &str) -> &'static str {
+    let ext = filename
+        .rsplit('.')
+        .next()
+        .map(str::to_ascii_lowercase)
+        .unwrap_or_default();
+    match ext.as_str() {
+        "html" | "htm" => "text/html",
+        "md" | "markdown" => "text/markdown",
+        "txt" | "log" => "text/plain",
+        "json" => "application/json",
+        "csv" => "text/csv",
+        "svg" => "image/svg+xml",
+        "png" => "image/png",
+        "jpg" | "jpeg" => "image/jpeg",
+        "webp" => "image/webp",
+        "gif" => "image/gif",
+        "pdf" => "application/pdf",
+        "xml" => "application/xml",
+        "js" | "mjs" => "text/javascript",
+        "css" => "text/css",
+        _ => "application/octet-stream",
+    }
+}
+
+fn is_textual_content_type(ct: &str) -> bool {
+    let base = ct
+        .split(';')
+        .next()
+        .unwrap_or("")
+        .trim()
+        .to_ascii_lowercase();
+    base.starts_with("text/")
+        || matches!(
+            base.as_str(),
+            "application/json" | "application/xml" | "application/javascript" | "image/svg+xml"
+        )
 }

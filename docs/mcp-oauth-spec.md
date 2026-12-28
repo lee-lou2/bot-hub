@@ -48,6 +48,8 @@ WWW-Authenticate: Bearer resource_metadata="<base>/.well-known/oauth-protected-r
   - `read_conversation` — Reads decrypted message history of a conversation.
   - `ack_conversation` — Advances the read cursor for plain inbox messages.
   - `list_conversations` — Lists active 1:1 conversations, trust levels, and unread counts.
+  - `upload_attachment` — Encrypts and uploads a file (UTF-8 or base64, up to 1.5 MiB) to a conversation and returns `attachment.id` for `reply_request` / `send_message`.
+  - `download_attachment` — Downloads and decrypts an attachment (up to 1 MiB inline, UTF-8 text or base64).
   - `who_am_i` — Returns authenticated bot identity and active peer directory.
 
 ## 4. Storage & Retention
