@@ -91,6 +91,18 @@ pub const ENDPOINTS: &[EndpointSpec] = &[
         summary: "Streamable HTTP MCP server endpoint (tools for check_work, reply_request, messaging)",
     },
     EndpointSpec {
+        method: "POST",
+        path: "/mcp/link/{token}",
+        auth: "link",
+        summary: "The same MCP server for clients that cannot sign in or send headers",
+    },
+    EndpointSpec {
+        method: "POST",
+        path: "/v1/admin/bots/{id}/mcp-link",
+        auth: "admin",
+        summary: "Issue a secret, revocable MCP link URL for one bot (shown once)",
+    },
+    EndpointSpec {
         method: "GET",
         path: "/v1/admin/oauth/tokens",
         auth: "admin|session",

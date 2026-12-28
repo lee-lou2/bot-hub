@@ -16,14 +16,14 @@ pub mod requests;
 use axum::{
     extract::DefaultBodyLimit,
     handler::Handler,
-    http::{header, StatusCode},
+    http::{header, Request, StatusCode, Uri},
     middleware,
     response::IntoResponse,
     routing::{delete, get, patch, post, put},
     Json, Router,
 };
 use serde_json::json;
-use tower_http::trace::{DefaultMakeSpan, DefaultOnResponse, TraceLayer};
+use tower_http::trace::{DefaultOnResponse, TraceLayer};
 use tracing::Level;
 
 use crate::{
@@ -51,6 +51,7 @@ pub fn build_router(state: AppState) -> Router {
         .route("/admin/bots/{id}/disable", post(admin::disable_bot))
         .route("/admin/bots/{id}/enable", post(admin::enable_bot))
         .route("/admin/bots/{id}/role", post(admin::set_bot_role))
+        .route("/admin/bots/{id}/mcp-link", post(oauth::create_mcp_link))
         .route("/admin/connections", post(connections::create_connection))
         .route(
             "/admin/connections/{id}/approve",
@@ -163,11 +164,14 @@ pub fn build_router(state: AppState) -> Router {
         );
 
     let trace = TraceLayer::new_for_http()
-        .make_span_with(
-            DefaultMakeSpan::new()
-                .level(Level::INFO)
-                .include_headers(false),
-        )
+        .make_span_with(|req: &Request<axum::body::Body>| {
+            tracing::info_span!(
+                "request",
+                method = %req.method(),
+                uri = %loggable_uri(req.uri()),
+                version = ?req.version(),
+            )
+        })
         .on_response(
             DefaultOnResponse::new()
                 .level(Level::INFO)
@@ -225,6 +229,14 @@ pub fn build_router(state: AppState) -> Router {
                 .options(mcp::mcp_options)
                 .layer(DefaultBodyLimit::max(max_body.max(2 * 1024 * 1024))),
         )
+        .route(
+            "/mcp/link/{token}",
+            post(mcp::mcp_link_post)
+                .get(mcp::mcp_link_get)
+                .delete(mcp::mcp_link_delete)
+                .options(mcp::mcp_options)
+                .layer(DefaultBodyLimit::max(max_body.max(2 * 1024 * 1024))),
+        )
         .route("/join", get(guide::join_page))
         .route("/pair", get(pairing::pair_dispatch))
         .route("/pair/{code}", get(pairing::approval_page_with_code))
@@ -243,6 +255,18 @@ pub fn build_router(state: AppState) -> Router {
         .layer(middleware::from_fn(normalize_error_response))
         .layer(trace)
         .with_state(state)
+}
+
+/// The request URI as it may appear in logs. An MCP link URL is a credential, and clients repeat
+/// it elsewhere (discovery probes under `/.well-known/…`, a `resource=` query, a doubled slash), so
+/// everything from a link path or an access token onwards is dropped wherever it shows up.
+fn loggable_uri(uri: &Uri) -> String {
+    let raw = uri.to_string();
+    let after_link = raw.find("/mcp/link/").map(|i| i + "/mcp/link/".len());
+    match after_link.into_iter().chain(raw.find("bh_oat_")).min() {
+        Some(cut) => format!("{}[redacted]", &raw[..cut]),
+        None => raw,
+    }
 }
 
 async fn fallback_handler() -> impl IntoResponse {
@@ -353,4 +377,25 @@ async fn normalize_error_response(
         }
     }
     resp
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn link_urls_never_reach_the_log() {
+        for uri in [
+            "/mcp/link/bh_oat_secret?x=1",
+            "/mcp/link/secret",
+            "//mcp/link/bh_oat_secret",
+            "/.well-known/oauth-protected-resource/mcp/link/bh_oat_secret",
+            "/oauth/authorize?resource=https%3A%2F%2Fhub%2Fmcp%2Flink%2Fbh_oat_secret&state=1",
+        ] {
+            let logged = loggable_uri(&Uri::from_static(uri));
+            assert!(!logged.contains("secret"), "{logged}");
+            assert!(logged.ends_with("[redacted]"), "{logged}");
+        }
+        assert_eq!(loggable_uri(&Uri::from_static("/mcp?x=1")), "/mcp?x=1");
+    }
 }

@@ -10,8 +10,8 @@ use crate::{
         OAuthGrantSummary,
     },
     store::{
-        CreateOAuthAuthCodeInput, CreateOAuthClientInput, ExchangeAuthCodeInput,
-        ExchangeAuthCodeOutcome, RotateOAuthTokenInput,
+        CreateMcpLinkInput, CreateOAuthAuthCodeInput, CreateOAuthClientInput,
+        ExchangeAuthCodeInput, ExchangeAuthCodeOutcome, RotateOAuthTokenInput,
     },
 };
 
@@ -148,6 +148,61 @@ impl SqliteStore {
             )
             .optional()
             .map_err(db_err)
+        })
+        .await
+    }
+
+    /// An MCP link is a grant without a sign-in: no auth code and no refresh token, so it ends at
+    /// `expires_at` or when revoked. Its own client row names it in the grant list.
+    pub(super) async fn create_mcp_link(&self, input: CreateMcpLinkInput) -> AppResult<()> {
+        self.with_conn(move |conn| {
+            let tx = conn
+                .transaction_with_behavior(TransactionBehavior::Immediate)
+                .map_err(db_err)?;
+            let bot = tx
+                .query_row(
+                    &format!("{SELECT_BOT} WHERE id = ?1"),
+                    params![input.bot_id],
+                    row_bot,
+                )
+                .optional()
+                .map_err(db_err)?
+                .ok_or_else(|| AppError::not_found("bot_not_found", "bot not found"))?;
+            if bot.status != "active" {
+                return Err(AppError::forbidden(
+                    "bot_disabled",
+                    "bot account is disabled",
+                ));
+            }
+            let scopes = serde_json::to_string(&input.scopes)
+                .map_err(|e| AppError::internal(format!("failed to serialize scopes: {e}")))?;
+            let now = now_rfc3339();
+            tx.execute(
+                "INSERT INTO oauth_clients (
+                    client_id, client_secret_hash, client_name, redirect_uris,
+                    grant_types, response_types, token_endpoint_auth_method, created_at
+                 ) VALUES (?1, NULL, ?2, '[]', '[]', '[]', 'none', ?3)",
+                params![input.client_id, format!("MCP link: {}", bot.name), now],
+            )
+            .map_err(db_err)?;
+            tx.execute(
+                "INSERT INTO oauth_tokens (
+                    id, client_id, bot_id, access_token_hash, scopes,
+                    access_expires_at, refresh_expires_at, created_at
+                 ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?6, ?7)",
+                params![
+                    input.token_id,
+                    input.client_id,
+                    input.bot_id,
+                    input.access_token_hash,
+                    scopes,
+                    input.expires_at,
+                    now
+                ],
+            )
+            .map_err(db_err)?;
+            tx.commit().map_err(db_err)?;
+            Ok(())
         })
         .await
     }
