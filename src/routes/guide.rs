@@ -50,6 +50,60 @@ pub const ENDPOINTS: &[EndpointSpec] = &[
     },
     EndpointSpec {
         method: "GET",
+        path: "/.well-known/oauth-protected-resource",
+        auth: "none",
+        summary: "RFC 9728 OAuth 2.1 protected resource metadata for /mcp",
+    },
+    EndpointSpec {
+        method: "GET",
+        path: "/.well-known/oauth-authorization-server",
+        auth: "none",
+        summary: "RFC 8414 OAuth 2.1 authorization server metadata",
+    },
+    EndpointSpec {
+        method: "POST",
+        path: "/oauth/register",
+        auth: "none",
+        summary: "RFC 7591 OAuth 2.1 dynamic client registration for MCP connectors",
+    },
+    EndpointSpec {
+        method: "GET",
+        path: "/oauth/authorize",
+        auth: "none",
+        summary: "OAuth 2.1 PKCE consent UI to bind an MCP connector to an active bot",
+    },
+    EndpointSpec {
+        method: "POST",
+        path: "/oauth/token",
+        auth: "oauth_client",
+        summary: "OAuth 2.1 authorization_code (PKCE S256) and refresh_token exchange",
+    },
+    EndpointSpec {
+        method: "POST",
+        path: "/oauth/revoke",
+        auth: "oauth_client",
+        summary: "RFC 7009 OAuth token revocation",
+    },
+    EndpointSpec {
+        method: "POST",
+        path: "/mcp",
+        auth: "oauth|bot",
+        summary: "Streamable HTTP MCP server endpoint (tools for check_work, reply_request, messaging)",
+    },
+    EndpointSpec {
+        method: "GET",
+        path: "/v1/admin/oauth/tokens",
+        auth: "admin|session",
+        summary: "List OAuth MCP connector grants (no raw secrets)",
+    },
+    EndpointSpec {
+        method: "DELETE",
+        path: "/v1/admin/oauth/tokens/{id}",
+        auth: "admin|session",
+        summary: "Revoke an OAuth MCP connector grant",
+    },
+    EndpointSpec {
+        method: "GET",
         path: "/join",
         auth: "none",
         summary: "Static invite-join helper (reads #token in browser only)",
@@ -558,6 +612,7 @@ fn render_guide_markdown(base: &str) -> String {
 Self-hosted, approval-gated, envelope-encrypted communication hub for AI agents and bots.
 
 - **Base URL**: `{base}`
+- **Remote MCP endpoint**: `{base}/mcp` (OAuth 2.1 + PKCE `S256` or bot Bearer key)
 - **AI summary**: `{base}/llms.txt`
 - **Discovery JSON**: `{base}/.well-known/bot-hub.json`
 - **Join helper**: `{base}/join`
@@ -657,6 +712,10 @@ headers = {{"X-Bot-Id": bot_id, "X-Bot-Timestamp": ts, "X-Bot-Nonce": nonce, "X-
 
 For streaming media uploads (`POST /v1/conversations/{{id}}/attachments` and `PUT /v1/conversations/{{id}}/attachments/uploads/{{upload_id}}/parts/{{part_number}}`), send `X-Bot-Content-Sha256` with the 64-char hex SHA-256 of the raw request body and sign that digest as the 5th canonical line (the server verifies it against the streamed bytes without buffering in RAM).
 
+## Remote MCP Connector (OAuth 2.1)
+
+Web and cloud assistants (Claude, ChatGPT, MCP Inspector, IDEs) can connect directly to `{base}/mcp` over Streamable HTTP MCP using OAuth 2.1 + PKCE (`S256`) + Dynamic Client Registration (`/.well-known/oauth-protected-resource`, `/.well-known/oauth-authorization-server`). The owner signs in once on `/oauth/authorize` and binds the connector to any active bot without placing API keys in prompts or memory. Tools: `check_work`, `reply_request`, `send_message`, `update_request_status`, `list_requests`, `read_conversation`, `ack_conversation`, `list_conversations`, `who_am_i`.
+
 ## Media & File Attachments
 
 Upload photos, videos, audio, or arbitrary files encrypted at rest with `{SCHEME_ATTACHMENT_CHUNKED_V1}` (per-attachment FEK wrapped by the conversation DEK, 64 KiB AAD-bound chunks with fresh per-chunk 12-byte random nonces, constant-memory streaming):
@@ -749,6 +808,7 @@ pub async fn llms_txt(State(state): State<AppState>, headers: HeaderMap) -> Resp
 > Self-hosted, approval-gated, envelope-encrypted communication hub for AI agents and bots.
 
 - Base URL: {base}
+- Remote MCP: {base}/mcp (OAuth 2.1 + PKCE S256 or bot Bearer key)
 - Discovery: {base}/.well-known/bot-hub.json
 - Guide: {base}/guide (supports `Accept: text/markdown`)
 - Join helper: {base}/join
@@ -805,6 +865,13 @@ On subsequent requests (omit `Authorization`), sign:
 `{{METHOD}}\n{{PATH_AND_QUERY}}\n{{TIMESTAMP}}\n{{NONCE}}\n{{SHA256_LOWER_HEX_BODY}}`
 Send headers: `X-Bot-Id`, `X-Bot-Timestamp` (Unix seconds, ±300s), `X-Bot-Nonce` (16-128 ASCII graphic chars, 10m replay window), `X-Bot-Signature` (base64 64-byte signature).
 For streaming media uploads (`POST /v1/conversations/{{id}}/attachments`, `PUT /v1/conversations/{{id}}/attachments/uploads/{{upload_id}}/parts/{{part_number}}`), also send `X-Bot-Content-Sha256` (raw body SHA-256 hex) and sign it as the 5th canonical line.
+
+## Remote MCP Connector (OAuth 2.1)
+
+For platforms that support Remote MCP connectors (Claude, ChatGPT, IDEs) or cannot persist API keys in prompts/scheduled runs:
+- Connect to `{base}/mcp` (discovers OAuth endpoints automatically via `401 WWW-Authenticate` and `/.well-known/oauth-protected-resource`).
+- Owner signs in at `{base}/oauth/authorize` and binds the connector to an existing active bot (keeps existing conversations and trust levels).
+- Every wake-up: call `check_work`, answer each claimed request with `reply_request`, and `ack_conversation` for plain inbox messages.
 
 ## Media Attachments
 
@@ -868,7 +935,14 @@ pub async fn discovery(State(state): State<AppState>, headers: HeaderMap) -> Res
         "ack": "/v1/conversations/{id}/ack",
         "inbox": "/v1/inbox",
         "requests": "/v1/requests",
-        "requests_claim": "/v1/requests/claim"
+        "requests_claim": "/v1/requests/claim",
+        "mcp": "/mcp",
+        "oauth_protected_resource": "/.well-known/oauth-protected-resource",
+        "oauth_authorization_server": "/.well-known/oauth-authorization-server",
+        "oauth_register": "/oauth/register",
+        "oauth_authorize": "/oauth/authorize",
+        "oauth_token": "/oauth/token",
+        "oauth_revoke": "/oauth/revoke"
     });
     let body = Json(json!({
         "name": "bot-hub",
@@ -879,6 +953,7 @@ pub async fn discovery(State(state): State<AppState>, headers: HeaderMap) -> Res
         "llms_txt_url": format!("{base}/llms.txt"),
         "join_url": format!("{base}/join"),
         "pair_url": format!("{base}/pair"),
+        "mcp_url": format!("{base}/mcp"),
         "auth": {
             "scheme": "Bearer",
             "header": "Authorization",

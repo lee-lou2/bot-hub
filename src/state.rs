@@ -474,4 +474,26 @@ impl AppState {
         }
         removed
     }
+
+    pub async fn run_oauth_cleanup_once(&self) -> usize {
+        let now = chrono::Utc::now();
+        // Keep recently-expired codes (1h) and revoked tokens (7d) long enough for replay detection.
+        let code_before =
+            (now - chrono::Duration::hours(1)).to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
+        let token_before =
+            (now - chrono::Duration::days(7)).to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
+        let client_before =
+            (now - chrono::Duration::days(30)).to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
+        match self
+            .store
+            .cleanup_expired_oauth(&code_before, &token_before, &client_before)
+            .await
+        {
+            Ok(n) => n,
+            Err(err) => {
+                tracing::warn!(error = %err, "failed to clean expired OAuth records");
+                0
+            }
+        }
+    }
 }

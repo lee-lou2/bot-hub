@@ -506,6 +506,11 @@ impl SqliteStore {
                 )
                 .map_err(db_err)?;
             }
+            // Revoke active OAuth tokens immediately when disabling a bot.
+            let _ = tx.execute(
+                "UPDATE oauth_tokens SET revoked_at = ?1 WHERE bot_id = ?2 AND revoked_at IS NULL",
+                params![now, bot_id],
+            );
             let mut stmt = tx
                 .prepare(
                     "SELECT id, conversation_id FROM connections

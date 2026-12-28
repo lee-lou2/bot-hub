@@ -79,6 +79,10 @@ async fn main() {
     if cleaned > 0 {
         tracing::info!(removed = cleaned, "startup media cleanup completed");
     }
+    let oauth_cleaned = state.run_oauth_cleanup_once().await;
+    if oauth_cleaned > 0 {
+        tracing::info!(removed = oauth_cleaned, "startup OAuth cleanup completed");
+    }
 
     let (shutdown_tx, mut shutdown_rx) = tokio::sync::watch::channel(false);
     let cleanup_state = state.clone();
@@ -93,6 +97,10 @@ async fn main() {
                     let removed = cleanup_state.run_media_cleanup_once().await;
                     if removed > 0 {
                         tracing::info!(removed, "media cleanup completed");
+                    }
+                    let oauth_removed = cleanup_state.run_oauth_cleanup_once().await;
+                    if oauth_removed > 0 {
+                        tracing::info!(removed = oauth_removed, "OAuth cleanup completed");
                     }
                 }
             }

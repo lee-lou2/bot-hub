@@ -8,10 +8,10 @@ use crate::{
     crypto::WrappedDek,
     error::AppResult,
     models::{
-        ApiKeyMeta, AuditLogRecord, AuthenticatedKey, BotDirectoryEntry, BotRecord,
-        ConnectionRecord, ConversationRecord, ConversationView, InboxEventRecord, InviteRecord,
-        NewAuditLog, PairingRequestRecord, PairingTicketRecord, RequestRecord, StoredAttachment,
-        StoredMessage, UploadSessionRecord,
+        ApiKeyMeta, AuditLogRecord, AuthenticatedKey, AuthenticatedOAuthToken, BotDirectoryEntry,
+        BotRecord, ConnectionRecord, ConversationRecord, ConversationView, InboxEventRecord,
+        InviteRecord, NewAuditLog, OAuthClientRecord, OAuthGrantSummary, PairingRequestRecord,
+        PairingTicketRecord, RequestRecord, StoredAttachment, StoredMessage, UploadSessionRecord,
     },
 };
 
@@ -256,6 +256,75 @@ pub struct CreateUploadSessionInput {
     pub meta_nonce: String,
     pub meta_ciphertext: String,
     pub expires_at: String,
+}
+
+#[derive(Debug, Clone)]
+pub struct CreateOAuthClientInput {
+    pub client_id: String,
+    pub client_secret_hash: Option<String>,
+    pub client_name: String,
+    pub redirect_uris: Vec<String>,
+    pub grant_types: Vec<String>,
+    pub response_types: Vec<String>,
+    pub token_endpoint_auth_method: String,
+}
+
+#[derive(Debug, Clone)]
+pub struct CreateOAuthAuthCodeInput {
+    pub code_hash: String,
+    pub client_id: String,
+    pub bot_id: String,
+    pub redirect_uri: String,
+    pub code_challenge: String,
+    pub scopes: Vec<String>,
+    pub resource: Option<String>,
+    pub expires_at: String,
+}
+
+#[derive(Debug, Clone)]
+pub struct CreateOAuthTokenInput {
+    pub id: String,
+    pub client_id: String,
+    pub bot_id: String,
+    pub auth_code_hash: Option<String>,
+    pub access_token_hash: String,
+    pub refresh_token_hash: String,
+    pub scopes: Vec<String>,
+    pub resource: Option<String>,
+    pub access_expires_at: String,
+    pub refresh_expires_at: String,
+}
+
+#[derive(Debug, Clone)]
+pub struct ExchangeAuthCodeInput {
+    pub code_hash: String,
+    pub client_id: String,
+    pub redirect_uri: String,
+    pub expected_resource: Option<String>,
+    pub pkce_verifier: String,
+    pub new_token_id: String,
+    pub new_access_token_hash: String,
+    pub new_refresh_token_hash: String,
+    pub new_access_expires_at: String,
+    pub new_refresh_expires_at: String,
+}
+
+#[derive(Debug, Clone)]
+pub enum ExchangeAuthCodeOutcome {
+    Issued(Box<AuthenticatedOAuthToken>),
+    InvalidGrant(&'static str),
+    InvalidTarget(&'static str),
+}
+
+#[derive(Debug, Clone)]
+pub struct RotateOAuthTokenInput {
+    pub old_refresh_hash: String,
+    pub client_id: Option<String>,
+    pub new_id: String,
+    pub new_access_token_hash: String,
+    pub new_refresh_token_hash: String,
+    pub new_access_expires_at: String,
+    pub new_refresh_expires_at: String,
 }
 
 #[derive(Debug, Clone, Copy, Default)]
@@ -511,4 +580,45 @@ pub trait Store: Send + Sync {
         key_hash: &str,
         scopes: &[String],
     ) -> AppResult<ClaimPairingOutcome>;
+
+    async fn create_oauth_client(
+        &self,
+        input: CreateOAuthClientInput,
+    ) -> AppResult<OAuthClientRecord>;
+    async fn get_oauth_client(&self, client_id: &str) -> AppResult<Option<OAuthClientRecord>>;
+    async fn create_oauth_auth_code(&self, input: CreateOAuthAuthCodeInput) -> AppResult<()>;
+    async fn exchange_oauth_auth_code(
+        &self,
+        input: ExchangeAuthCodeInput,
+    ) -> AppResult<ExchangeAuthCodeOutcome>;
+    async fn find_oauth_token_by_access_hash(
+        &self,
+        access_token_hash: &str,
+    ) -> AppResult<Option<AuthenticatedOAuthToken>>;
+    async fn find_oauth_client_id_by_token_hash(
+        &self,
+        token_hash: &str,
+    ) -> AppResult<Option<String>>;
+    async fn find_oauth_client_id_by_refresh_hash(
+        &self,
+        refresh_token_hash: &str,
+    ) -> AppResult<Option<String>>;
+    async fn rotate_oauth_token(
+        &self,
+        input: RotateOAuthTokenInput,
+    ) -> AppResult<Option<AuthenticatedOAuthToken>>;
+    async fn touch_oauth_token(&self, token_id: &str) -> AppResult<()>;
+    async fn revoke_oauth_token_by_hash(
+        &self,
+        token_hash: &str,
+        client_id: Option<&str>,
+    ) -> AppResult<bool>;
+    async fn revoke_oauth_token_by_id(&self, token_id: &str) -> AppResult<bool>;
+    async fn list_oauth_tokens(&self) -> AppResult<Vec<OAuthGrantSummary>>;
+    async fn cleanup_expired_oauth(
+        &self,
+        code_before_rfc3339: &str,
+        token_before_rfc3339: &str,
+        client_before_rfc3339: &str,
+    ) -> AppResult<usize>;
 }

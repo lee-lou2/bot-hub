@@ -3,6 +3,7 @@ mod audit;
 mod bots;
 mod connections;
 mod messaging;
+mod oauth;
 mod pairing;
 mod requests;
 mod row;
@@ -21,18 +22,20 @@ use crate::{
     crypto::WrappedDek,
     error::{AppError, AppResult},
     models::{
-        ApiKeyMeta, AuditLogRecord, AuthenticatedKey, BotDirectoryEntry, BotRecord,
-        ConnectionRecord, ConversationRecord, ConversationView, InboxEventRecord, InviteRecord,
-        NewAuditLog, PairingRequestRecord, PairingTicketRecord, RequestRecord, StoredAttachment,
-        StoredMessage, UploadSessionRecord,
+        ApiKeyMeta, AuditLogRecord, AuthenticatedKey, AuthenticatedOAuthToken, BotDirectoryEntry,
+        BotRecord, ConnectionRecord, ConversationRecord, ConversationView, InboxEventRecord,
+        InviteRecord, NewAuditLog, OAuthClientRecord, OAuthGrantSummary, PairingRequestRecord,
+        PairingTicketRecord, RequestRecord, StoredAttachment, StoredMessage, UploadSessionRecord,
     },
     store::{
         ApproveOutcome, ApprovePairingInput, ApprovePairingOutcome, ClaimOutcome,
         ClaimPairingOutcome, CreateApiKeyInput, CreateConnectionInput, CreateInviteInput,
-        CreatePairingRequestInput, CreatePairingTicketInput, CreateUploadSessionInput,
-        DisableBotOutcome, ExpiredMediaCleanup, InsertAttachmentInput, InsertMessageInput,
-        InsertMessageOutcome, ListRequestsFilter, MediaStorageUsage, RegisterBotDirectInput,
-        RegisterBotInput, Store, UpdateBotProfileInput, UpdateRequestInput,
+        CreateOAuthAuthCodeInput, CreateOAuthClientInput, CreatePairingRequestInput,
+        CreatePairingTicketInput, CreateUploadSessionInput, DisableBotOutcome,
+        ExchangeAuthCodeInput, ExchangeAuthCodeOutcome, ExpiredMediaCleanup, InsertAttachmentInput,
+        InsertMessageInput, InsertMessageOutcome, ListRequestsFilter, MediaStorageUsage,
+        RegisterBotDirectInput, RegisterBotInput, RotateOAuthTokenInput, Store,
+        UpdateBotProfileInput, UpdateRequestInput,
     },
 };
 
@@ -581,5 +584,77 @@ impl Store for SqliteStore {
         scopes: &[String],
     ) -> AppResult<ClaimPairingOutcome> {
         SqliteStore::claim_pairing_request(self, id, key_id, key_prefix, key_hash, scopes).await
+    }
+    async fn create_oauth_client(
+        &self,
+        input: CreateOAuthClientInput,
+    ) -> AppResult<OAuthClientRecord> {
+        SqliteStore::create_oauth_client(self, input).await
+    }
+    async fn get_oauth_client(&self, client_id: &str) -> AppResult<Option<OAuthClientRecord>> {
+        SqliteStore::get_oauth_client(self, client_id).await
+    }
+    async fn create_oauth_auth_code(&self, input: CreateOAuthAuthCodeInput) -> AppResult<()> {
+        SqliteStore::create_oauth_auth_code(self, input).await
+    }
+    async fn exchange_oauth_auth_code(
+        &self,
+        input: ExchangeAuthCodeInput,
+    ) -> AppResult<ExchangeAuthCodeOutcome> {
+        SqliteStore::exchange_oauth_auth_code(self, input).await
+    }
+    async fn find_oauth_token_by_access_hash(
+        &self,
+        access_token_hash: &str,
+    ) -> AppResult<Option<AuthenticatedOAuthToken>> {
+        SqliteStore::find_oauth_token_by_access_hash(self, access_token_hash).await
+    }
+    async fn find_oauth_client_id_by_token_hash(
+        &self,
+        token_hash: &str,
+    ) -> AppResult<Option<String>> {
+        SqliteStore::find_oauth_client_id_by_token_hash(self, token_hash).await
+    }
+    async fn find_oauth_client_id_by_refresh_hash(
+        &self,
+        refresh_token_hash: &str,
+    ) -> AppResult<Option<String>> {
+        SqliteStore::find_oauth_client_id_by_refresh_hash(self, refresh_token_hash).await
+    }
+    async fn rotate_oauth_token(
+        &self,
+        input: RotateOAuthTokenInput,
+    ) -> AppResult<Option<AuthenticatedOAuthToken>> {
+        SqliteStore::rotate_oauth_token(self, input).await
+    }
+    async fn touch_oauth_token(&self, token_id: &str) -> AppResult<()> {
+        SqliteStore::touch_oauth_token(self, token_id).await
+    }
+    async fn revoke_oauth_token_by_hash(
+        &self,
+        token_hash: &str,
+        client_id: Option<&str>,
+    ) -> AppResult<bool> {
+        SqliteStore::revoke_oauth_token_by_hash(self, token_hash, client_id).await
+    }
+    async fn revoke_oauth_token_by_id(&self, token_id: &str) -> AppResult<bool> {
+        SqliteStore::revoke_oauth_token_by_id(self, token_id).await
+    }
+    async fn list_oauth_tokens(&self) -> AppResult<Vec<OAuthGrantSummary>> {
+        SqliteStore::list_oauth_tokens(self).await
+    }
+    async fn cleanup_expired_oauth(
+        &self,
+        code_before_rfc3339: &str,
+        token_before_rfc3339: &str,
+        client_before_rfc3339: &str,
+    ) -> AppResult<usize> {
+        SqliteStore::cleanup_expired_oauth(
+            self,
+            code_before_rfc3339,
+            token_before_rfc3339,
+            client_before_rfc3339,
+        )
+        .await
     }
 }

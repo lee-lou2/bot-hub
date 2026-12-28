@@ -4639,3 +4639,1168 @@ async fn test_45_unsettled_work_never_masks_newer_work() {
         .await;
     assert!(p.pending(&p.worker).await);
 }
+
+fn pkce_challenge_s256(verifier: &str) -> String {
+    use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine};
+    use sha2::{Digest, Sha256};
+    URL_SAFE_NO_PAD.encode(Sha256::digest(verifier.as_bytes()))
+}
+
+fn extract_query_param(url: &str, name: &str) -> Option<String> {
+    let query = url.split_once('?')?.1;
+    for pair in query.split('&') {
+        if let Some((k, v)) = pair.split_once('=') {
+            if k == name {
+                return Some(v.to_string());
+            }
+        }
+    }
+    None
+}
+
+async fn login_admin_cookie(h: &TestHarness) -> String {
+    let resp = h
+        .client
+        .post(h.url("/v1/admin/session"))
+        .json(&json!({ "admin_token": h.admin_token }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    resp.headers()
+        .get("set-cookie")
+        .unwrap()
+        .to_str()
+        .unwrap()
+        .split(';')
+        .next()
+        .unwrap()
+        .to_string()
+}
+
+#[tokio::test]
+async fn test_46_oauth_mcp_full_connector_flow_and_tools() {
+    let p = Pair::new().await;
+    let h = &p.h;
+
+    // 1. Unauthenticated /mcp returns 401 + RFC 9728 WWW-Authenticate header.
+    for method in ["POST", "GET"] {
+        let req = match method {
+            "POST" => h
+                .client
+                .post(h.url("/mcp"))
+                .json(&json!({"jsonrpc":"2.0","id":1,"method":"ping"})),
+            _ => h.client.get(h.url("/mcp")),
+        };
+        let r = req.send().await.unwrap();
+        assert_eq!(r.status(), StatusCode::UNAUTHORIZED);
+        let www = r
+            .headers()
+            .get("www-authenticate")
+            .unwrap()
+            .to_str()
+            .unwrap();
+        assert!(
+            www.contains("resource_metadata=")
+                && www.contains("/.well-known/oauth-protected-resource"),
+            "unexpected WWW-Authenticate: {www}"
+        );
+    }
+
+    // 2. Discovery metadata endpoints (RFC 9728 + RFC 8414 + OIDC alias + CORS preflight).
+    for path in [
+        "/.well-known/oauth-protected-resource",
+        "/.well-known/oauth-protected-resource/mcp",
+    ] {
+        let r = h.client.get(h.url(path)).send().await.unwrap();
+        assert_eq!(r.status(), StatusCode::OK);
+        assert_eq!(r.headers().get("access-control-allow-origin").unwrap(), "*");
+        let v: Value = r.json().await.unwrap();
+        assert_eq!(v["resource"], json!(format!("{}/mcp", h.base_url)));
+        assert_eq!(v["authorization_servers"][0], json!(h.base_url));
+    }
+    for path in [
+        "/.well-known/oauth-authorization-server",
+        "/.well-known/openid-configuration",
+    ] {
+        let r = h.client.get(h.url(path)).send().await.unwrap();
+        assert_eq!(r.status(), StatusCode::OK);
+        let v: Value = r.json().await.unwrap();
+        assert_eq!(v["issuer"], json!(h.base_url));
+        assert_eq!(
+            v["registration_endpoint"],
+            json!(format!("{}/oauth/register", h.base_url))
+        );
+        assert_eq!(v["code_challenge_methods_supported"], json!(["S256"]));
+    }
+    let preflight = h
+        .client
+        .request(reqwest::Method::OPTIONS, h.url("/mcp"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(preflight.status(), StatusCode::NO_CONTENT);
+
+    // 3. Dynamic Client Registration (public PKCE client, like Claude / ChatGPT connectors).
+    let redirect_uri = "https://connector.example/api/mcp/auth_callback";
+    let dcr = h
+        .client
+        .post(h.url("/oauth/register"))
+        .json(&json!({
+            "client_name": "Remote Assistant",
+            "redirect_uris": [redirect_uri],
+            "grant_types": ["authorization_code", "refresh_token"],
+            "response_types": ["code"],
+            "token_endpoint_auth_method": "none"
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(dcr.status(), StatusCode::CREATED);
+    let dcr_v: Value = dcr.json().await.unwrap();
+    let client_id = dcr_v["client_id"].as_str().unwrap().to_string();
+    assert!(
+        dcr_v.get("client_secret").is_none(),
+        "public client must not receive client_secret"
+    );
+
+    // 4. Consent screen HTML + admin session approval -> authorization code.
+    let verifier = "v_example_pkce_verifier_0123456789_abcdefghijklmnopqrstuvwxyz";
+    let challenge = pkce_challenge_s256(verifier);
+    let auth_url = format!(
+        "/oauth/authorize?response_type=code&client_id={client_id}&redirect_uri={redirect_uri}&state=st_123&scope=mcp:tools&code_challenge={challenge}&code_challenge_method=S256"
+    );
+    let consent = h.client.get(h.url(&auth_url)).send().await.unwrap();
+    assert_eq!(consent.status(), StatusCode::OK);
+    assert_eq!(consent.headers().get("x-frame-options").unwrap(), "DENY");
+    let consent_html = consent.text().await.unwrap();
+    assert!(consent_html.contains("Remote Assistant"));
+
+    let cookie = login_admin_cookie(h).await;
+    let bots_resp = h
+        .client
+        .get(h.url("/v1/oauth/bots"))
+        .header("cookie", &cookie)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(bots_resp.status(), StatusCode::OK);
+    let bots_v: Value = bots_resp.json().await.unwrap();
+    assert!(bots_v["bots"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|b| b["id"] == p.worker.id));
+
+    let dec = h
+        .client
+        .post(h.url("/oauth/authorize/decision"))
+        .header("cookie", &cookie)
+        .header("x-bot-hub-action", "1")
+        .json(&json!({
+            "decision": "approve",
+            "client_id": client_id,
+            "redirect_uri": redirect_uri,
+            "code_challenge": challenge,
+            "code_challenge_method": "S256",
+            "state": "st_123",
+            "scope": "mcp:tools",
+            "resource": format!("{}/mcp", h.base_url),
+            "bot_id": p.worker.id
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(dec.status(), StatusCode::OK);
+    let dec_v: Value = dec.json().await.unwrap();
+    let redirect_to = dec_v["redirect_to"].as_str().unwrap();
+    assert!(redirect_to.starts_with(redirect_uri));
+    assert_eq!(
+        extract_query_param(redirect_to, "state").as_deref(),
+        Some("st_123")
+    );
+    let auth_code = extract_query_param(redirect_to, "code").unwrap();
+
+    // 5. Exchange code for OAuth access + refresh tokens via form-urlencoded POST /oauth/token.
+    let tok_resp = h
+        .client
+        .post(h.url("/oauth/token"))
+        .form(&[
+            ("grant_type", "authorization_code"),
+            ("code", auth_code.as_str()),
+            ("redirect_uri", redirect_uri),
+            ("client_id", client_id.as_str()),
+            ("code_verifier", verifier),
+        ])
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(tok_resp.status(), StatusCode::OK);
+    assert_eq!(tok_resp.headers().get("cache-control").unwrap(), "no-store");
+    let tok_v: Value = tok_resp.json().await.unwrap();
+    let access_token = tok_v["access_token"].as_str().unwrap().to_string();
+    let refresh_token = tok_v["refresh_token"].as_str().unwrap().to_string();
+    assert!(access_token.starts_with("bh_oat_"));
+    assert!(refresh_token.starts_with("bh_ort_"));
+    assert_eq!(tok_v["token_type"], "Bearer");
+
+    // 6. Full Streamable HTTP MCP workflow: initialize -> tools/list -> check_work -> reply_request -> ack.
+    let init = h
+        .client
+        .post(h.url("/mcp"))
+        .bearer_auth(&access_token)
+        .json(&json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "initialize",
+            "params": {
+                "protocolVersion": "2025-06-18",
+                "capabilities": {},
+                "clientInfo": { "name": "test-client", "version": "1.0" }
+            }
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(init.status(), StatusCode::OK);
+    let session_id = init
+        .headers()
+        .get("mcp-session-id")
+        .unwrap()
+        .to_str()
+        .unwrap()
+        .to_string();
+    let init_v: Value = init.json().await.unwrap();
+    assert_eq!(init_v["result"]["protocolVersion"], "2025-06-18");
+    assert_eq!(init_v["result"]["serverInfo"]["name"], "bot-hub");
+
+    // Notification returns 202 Accepted.
+    let notif = h
+        .client
+        .post(h.url("/mcp"))
+        .bearer_auth(&access_token)
+        .header("mcp-session-id", &session_id)
+        .json(&json!({ "jsonrpc": "2.0", "method": "notifications/initialized" }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(notif.status(), StatusCode::ACCEPTED);
+
+    // tools/list returns all 9 tools with annotations.
+    let list = h
+        .client
+        .post(h.url("/mcp"))
+        .bearer_auth(&access_token)
+        .header("mcp-session-id", &session_id)
+        .json(&json!({ "jsonrpc": "2.0", "id": 2, "method": "tools/list" }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(list.status(), StatusCode::OK);
+    let list_v: Value = list.json().await.unwrap();
+    let tool_names: Vec<&str> = list_v["result"]["tools"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|t| t["name"].as_str().unwrap())
+        .collect();
+    for expected in [
+        "check_work",
+        "reply_request",
+        "send_message",
+        "update_request_status",
+        "list_requests",
+        "read_conversation",
+        "ack_conversation",
+        "list_conversations",
+        "who_am_i",
+    ] {
+        assert!(
+            tool_names.contains(&expected),
+            "missing MCP tool {expected}"
+        );
+    }
+
+    // Asker assigns a tracked task; worker claims & answers it purely through MCP tools.
+    let req_msg_id = p.ask("audit draft alpha").await;
+    let check_resp = h
+        .client
+        .post(h.url("/mcp"))
+        .bearer_auth(&access_token)
+        .header("mcp-session-id", &session_id)
+        .json(&json!({
+            "jsonrpc": "2.0",
+            "id": 3,
+            "method": "tools/call",
+            "params": { "name": "check_work", "arguments": { "limit": 5 } }
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(check_resp.status(), StatusCode::OK);
+    let check_v: Value = check_resp.json().await.unwrap();
+    assert_eq!(check_v["result"]["isError"], false);
+    let claimed = &check_v["result"]["structuredContent"]["claimed_requests"];
+    assert_eq!(claimed.as_array().unwrap().len(), 1);
+    assert_eq!(claimed[0]["message"]["id"], req_msg_id);
+    assert_eq!(claimed[0]["message"]["body"], "audit draft alpha");
+
+    let reply_resp = h
+        .client
+        .post(h.url("/mcp"))
+        .bearer_auth(&access_token)
+        .header("mcp-session-id", &session_id)
+        .json(&json!({
+            "jsonrpc": "2.0",
+            "id": 4,
+            "method": "tools/call",
+            "params": {
+                "name": "reply_request",
+                "arguments": {
+                    "conversation_id": p.conv,
+                    "request_message_id": req_msg_id,
+                    "body": "audit passed: score 92",
+                    "status": "done"
+                }
+            }
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(reply_resp.status(), StatusCode::OK);
+    let reply_v: Value = reply_resp.json().await.unwrap();
+    assert_eq!(reply_v["result"]["isError"], false);
+    assert_eq!(p.status(&req_msg_id).await["status"], "done");
+
+    // Static bot api_key also works on /mcp; GET returns 405 once authed; DELETE returns 204.
+    let who = h
+        .client
+        .post(h.url("/mcp"))
+        .bearer_auth(&p.worker.api_key)
+        .json(&json!({
+            "jsonrpc": "2.0",
+            "id": 5,
+            "method": "tools/call",
+            "params": { "name": "who_am_i", "arguments": {} }
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(who.status(), StatusCode::OK);
+    let who_v: Value = who.json().await.unwrap();
+    assert_eq!(
+        who_v["result"]["structuredContent"]["me"]["id"],
+        p.worker.id
+    );
+
+    assert_eq!(
+        h.client
+            .get(h.url("/mcp"))
+            .bearer_auth(&access_token)
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::METHOD_NOT_ALLOWED
+    );
+    assert_eq!(
+        h.client
+            .delete(h.url("/mcp"))
+            .bearer_auth(&access_token)
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::NO_CONTENT
+    );
+}
+
+#[tokio::test]
+async fn test_47_oauth_security_pkce_replay_redirect_refresh_and_revocation() {
+    let p = Pair::new().await;
+    let h = &p.h;
+
+    // 1. Dangerous redirect_uris rejected on DCR.
+    for bad_uri in [
+        "javascript:alert(1)",
+        "http://evil.example/cb",
+        "https://good.example/cb#frag",
+        "https://user:pass@good.example/cb",
+    ] {
+        let r = h
+            .client
+            .post(h.url("/oauth/register"))
+            .json(&json!({ "client_name": "bad", "redirect_uris": [bad_uri] }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r.status(), StatusCode::BAD_REQUEST, "must reject {bad_uri}");
+    }
+
+    // 2. Register a confidential client (`client_secret_post`) with loopback callback.
+    let cb = "http://127.0.0.1:43123/callback";
+    let dcr = h
+        .client
+        .post(h.url("/oauth/register"))
+        .json(&json!({
+            "client_name": "Confidential Client",
+            "redirect_uris": [cb],
+            "token_endpoint_auth_method": "client_secret_post"
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(dcr.status(), StatusCode::CREATED);
+    let dcr_v: Value = dcr.json().await.unwrap();
+    let client_id = dcr_v["client_id"].as_str().unwrap().to_string();
+    let client_secret = dcr_v["client_secret"].as_str().unwrap().to_string();
+
+    // Unregistered redirect_uri or plain PKCE rejected without redirect.
+    let bad_auth = h
+        .client
+        .get(h.url(&format!(
+            "/oauth/authorize?response_type=code&client_id={client_id}&redirect_uri=https://evil.example/cb&code_challenge=aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa&code_challenge_method=S256"
+        )))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(bad_auth.status(), StatusCode::BAD_REQUEST);
+
+    let plain_pkce = h
+        .client
+        .get(h.url(&format!(
+            "/oauth/authorize?response_type=code&client_id={client_id}&redirect_uri={cb}&code_challenge=aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa&code_challenge_method=plain"
+        )))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(plain_pkce.status(), StatusCode::BAD_REQUEST);
+
+    // 3. CSRF header required for cookie-authenticated consent decision.
+    let cookie = login_admin_cookie(h).await;
+    let verifier = "confidential_pkce_verifier_0123456789_abcdefghijklmnop";
+    let challenge = pkce_challenge_s256(verifier);
+    let no_csrf = h
+        .client
+        .post(h.url("/oauth/authorize/decision"))
+        .header("cookie", &cookie)
+        .json(&json!({
+            "decision": "approve",
+            "client_id": client_id,
+            "redirect_uri": cb,
+            "code_challenge": challenge,
+            "code_challenge_method": "S256",
+            "bot_id": p.worker.id
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(no_csrf.status(), StatusCode::FORBIDDEN);
+
+    // Helper to mint an auth code cleanly.
+    let mint_code = |ch: &str| {
+        let cookie = cookie.clone();
+        let cid = client_id.clone();
+        let bid = p.worker.id.clone();
+        let ch = ch.to_string();
+        async move {
+            let r = h
+                .client
+                .post(h.url("/oauth/authorize/decision"))
+                .header("cookie", &cookie)
+                .header("x-bot-hub-action", "1")
+                .json(&json!({
+                    "decision": "approve",
+                    "client_id": cid,
+                    "redirect_uri": cb,
+                    "code_challenge": ch,
+                    "code_challenge_method": "S256",
+                    "bot_id": bid
+                }))
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(r.status(), StatusCode::OK);
+            let v: Value = r.json().await.unwrap();
+            extract_query_param(v["redirect_to"].as_str().unwrap(), "code").unwrap()
+        }
+    };
+
+    // 4. Wrong PKCE verifier rejected AND burns the single-use code.
+    let code_bad_pkce = mint_code(&challenge).await;
+    let wrong_v = h
+        .client
+        .post(h.url("/oauth/token"))
+        .form(&[
+            ("grant_type", "authorization_code"),
+            ("code", code_bad_pkce.as_str()),
+            ("redirect_uri", cb),
+            ("client_id", client_id.as_str()),
+            ("client_secret", client_secret.as_str()),
+            (
+                "code_verifier",
+                "wrong_verifier_0123456789_abcdefghijklmnopqrstuvwxyz",
+            ),
+        ])
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(wrong_v.status(), StatusCode::BAD_REQUEST);
+
+    // 5. Mint valid token, then replay the auth code -> replay revokes issued tokens!
+    let code_replay = mint_code(&challenge).await;
+    let tok1 = h
+        .client
+        .post(h.url("/oauth/token"))
+        .form(&[
+            ("grant_type", "authorization_code"),
+            ("code", code_replay.as_str()),
+            ("redirect_uri", cb),
+            ("client_id", client_id.as_str()),
+            ("client_secret", client_secret.as_str()),
+            ("code_verifier", verifier),
+        ])
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(tok1.status(), StatusCode::OK);
+    let tok1_v: Value = tok1.json().await.unwrap();
+    let access1 = tok1_v["access_token"].as_str().unwrap().to_string();
+
+    // Replay must fail AND revoke access1.
+    let replay = h
+        .client
+        .post(h.url("/oauth/token"))
+        .form(&[
+            ("grant_type", "authorization_code"),
+            ("code", code_replay.as_str()),
+            ("redirect_uri", cb),
+            ("client_id", client_id.as_str()),
+            ("client_secret", client_secret.as_str()),
+            ("code_verifier", verifier),
+        ])
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(replay.status(), StatusCode::BAD_REQUEST);
+    let after_replay = h
+        .client
+        .post(h.url("/mcp"))
+        .bearer_auth(&access1)
+        .json(&json!({"jsonrpc":"2.0","id":1,"method":"ping"}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(after_replay.status(), StatusCode::UNAUTHORIZED);
+
+    // 6. Refresh token rotation + confidential client secret enforcement (even when client_id omitted!).
+    let code2 = mint_code(&challenge).await;
+    let tok2: Value = h
+        .client
+        .post(h.url("/oauth/token"))
+        .form(&[
+            ("grant_type", "authorization_code"),
+            ("code", code2.as_str()),
+            ("redirect_uri", cb),
+            ("client_id", client_id.as_str()),
+            ("client_secret", client_secret.as_str()),
+            ("code_verifier", verifier),
+        ])
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let access2 = tok2["access_token"].as_str().unwrap().to_string();
+    let refresh2 = tok2["refresh_token"].as_str().unwrap().to_string();
+
+    let missing_secret = h
+        .client
+        .post(h.url("/oauth/token"))
+        .form(&[
+            ("grant_type", "refresh_token"),
+            ("refresh_token", refresh2.as_str()),
+        ])
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(missing_secret.status(), StatusCode::UNAUTHORIZED);
+
+    let rotated = h
+        .client
+        .post(h.url("/oauth/token"))
+        .basic_auth(&client_id, Some(&client_secret))
+        .form(&[
+            ("grant_type", "refresh_token"),
+            ("refresh_token", refresh2.as_str()),
+        ])
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(rotated.status(), StatusCode::OK);
+    let rot_v: Value = rotated.json().await.unwrap();
+    let access3 = rot_v["access_token"].as_str().unwrap().to_string();
+    let refresh3 = rot_v["refresh_token"].as_str().unwrap().to_string();
+
+    // Old access & refresh tokens are dead; new access token works.
+    assert_eq!(
+        h.client
+            .post(h.url("/mcp"))
+            .bearer_auth(&access2)
+            .json(&json!({"jsonrpc":"2.0","id":1,"method":"ping"}))
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::UNAUTHORIZED
+    );
+    assert_eq!(
+        h.client
+            .post(h.url("/mcp"))
+            .bearer_auth(&access3)
+            .json(&json!({"jsonrpc":"2.0","id":1,"method":"ping"}))
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::OK
+    );
+
+    // Admin token list shows grant without leaking raw tokens; DB files hold no plaintext secrets.
+    let grants: Value = h
+        .client
+        .get(h.url("/v1/admin/oauth/tokens"))
+        .bearer_auth(&h.admin_token)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let grants_str = grants.to_string();
+    assert!(!grants_str.contains(&access3) && !grants_str.contains(&refresh3));
+
+    // Disabling the bot immediately invalidates its OAuth access & refresh tokens.
+    let dis = h
+        .client
+        .post(h.url(&format!("/v1/admin/bots/{}/disable", p.worker.id)))
+        .bearer_auth(&h.admin_token)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(dis.status(), StatusCode::OK);
+    assert_eq!(
+        h.client
+            .post(h.url("/mcp"))
+            .bearer_auth(&access3)
+            .json(&json!({"jsonrpc":"2.0","id":1,"method":"ping"}))
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::UNAUTHORIZED
+    );
+    assert_eq!(
+        h.client
+            .post(h.url("/oauth/token"))
+            .basic_auth(&client_id, Some(&client_secret))
+            .form(&[
+                ("grant_type", "refresh_token"),
+                ("refresh_token", refresh3.as_str()),
+            ])
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::BAD_REQUEST
+    );
+
+    // No raw OAuth secrets stored anywhere in SQLite database files.
+    let db_bytes = fs::read(&h.db_path).unwrap();
+    for secret in [
+        &access1,
+        &access2,
+        &access3,
+        &refresh2,
+        &refresh3,
+        &client_secret,
+        &code2,
+    ] {
+        assert!(
+            !db_bytes
+                .windows(secret.len())
+                .any(|w| w == secret.as_bytes()),
+            "raw OAuth secret leaked into SQLite database"
+        );
+    }
+}
+
+#[tokio::test]
+async fn test_48_oauth_mcp_security_hardening_regressions() {
+    let p = Pair::new().await;
+    let h = &p.h;
+
+    // 1. Strict redirect_uri host/port validation rejects invalid ports, empty hosts, bad IPv6.
+    for bad_uri in [
+        "https://example.com:99999/cb",
+        "https://example.com:0/cb",
+        "https://example.com:abc/cb",
+        "https://:443/cb",
+        "https://-bad.example/cb",
+        "https://bad..example/cb",
+        "http://[::1]:bad/cb",
+        "http://[not-ipv6]:8080/cb",
+    ] {
+        let r = h
+            .client
+            .post(h.url("/oauth/register"))
+            .json(&json!({ "client_name": "bad-auth", "redirect_uris": [bad_uri] }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r.status(), StatusCode::BAD_REQUEST, "must reject {bad_uri}");
+    }
+
+    // Valid IPv6 loopback callback + placeholder-injection client_name.
+    let cb = "http://[::1]:43210/cb";
+    let dcr: Value = h
+        .client
+        .post(h.url("/oauth/register"))
+        .json(&json!({
+            "client_name": "__REQ_JSON__<script>alert(1)</script>",
+            "redirect_uris": [cb],
+            "token_endpoint_auth_method": "client_secret_post"
+        }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let client_id = dcr["client_id"].as_str().unwrap().to_string();
+    let client_secret = dcr["client_secret"].as_str().unwrap().to_string();
+
+    // 2. Consent screen template renders single-pass: placeholder in client_name is NOT expanded
+    //    into raw JSON inside HTML, and HTML tags are escaped.
+    let verifier = "hardening_pkce_verifier_0123456789_abcdefghijklmnopqrst";
+    let challenge = pkce_challenge_s256(verifier);
+    let auth_html = h
+        .client
+        .get(h.url("/oauth/authorize"))
+        .query(&[
+            ("response_type", "code"),
+            ("client_id", client_id.as_str()),
+            ("redirect_uri", cb),
+            ("code_challenge", challenge.as_str()),
+            ("code_challenge_method", "S256"),
+            ("scope", "mcp:tools evil:admin"),
+            ("state", "__CLIENT_NAME__</script>"),
+        ])
+        .send()
+        .await
+        .unwrap()
+        .text()
+        .await
+        .unwrap();
+    assert!(
+        auth_html.contains("__REQ_JSON__&lt;script&gt;alert(1)&lt;/script&gt;"),
+        "client_name must remain escaped literal text without double substitution"
+    );
+    assert!(
+        !auth_html.contains("<script>alert(1)</script>"),
+        "unescaped script tag must never appear in consent HTML"
+    );
+    assert!(
+        !auth_html.contains("evil:admin"),
+        "unsupported scopes must be narrowed to mcp:tools"
+    );
+
+    let cookie = login_admin_cookie(h).await;
+    let mint_code = || {
+        let cookie = cookie.clone();
+        let cid = client_id.clone();
+        let bid = p.worker.id.clone();
+        let ch = challenge.clone();
+        async move {
+            let r = h
+                .client
+                .post(h.url("/oauth/authorize/decision"))
+                .header("cookie", &cookie)
+                .header("x-bot-hub-action", "1")
+                .json(&json!({
+                    "decision": "approve",
+                    "client_id": cid,
+                    "redirect_uri": cb,
+                    "code_challenge": ch,
+                    "code_challenge_method": "S256",
+                    "bot_id": bid
+                }))
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(r.status(), StatusCode::OK);
+            let v: Value = r.json().await.unwrap();
+            extract_query_param(v["redirect_to"].as_str().unwrap(), "code").unwrap()
+        }
+    };
+
+    // 3. Concurrent auth-code replay: atomic transaction guarantees the issued token is revoked.
+    let race_code = mint_code().await;
+    let exchange_once = |code: String| {
+        let client = h.client.clone();
+        let url = h.url("/oauth/token");
+        let cid = client_id.clone();
+        let csec = client_secret.clone();
+        async move {
+            client
+                .post(url)
+                .form(&[
+                    ("grant_type", "authorization_code"),
+                    ("code", code.as_str()),
+                    ("redirect_uri", cb),
+                    ("client_id", cid.as_str()),
+                    ("client_secret", csec.as_str()),
+                    ("code_verifier", verifier),
+                ])
+                .send()
+                .await
+                .unwrap()
+        }
+    };
+    let (r1, r2) = tokio::join!(
+        exchange_once(race_code.clone()),
+        exchange_once(race_code.clone())
+    );
+    let statuses = [r1.status(), r2.status()];
+    assert!(
+        statuses.contains(&StatusCode::OK) && statuses.contains(&StatusCode::BAD_REQUEST),
+        "expected one 200 and one 400 on concurrent replay, got {statuses:?}"
+    );
+    let raced_access = if r1.status() == StatusCode::OK {
+        r1.json::<Value>().await.unwrap()["access_token"]
+            .as_str()
+            .unwrap()
+            .to_string()
+    } else {
+        r2.json::<Value>().await.unwrap()["access_token"]
+            .as_str()
+            .unwrap()
+            .to_string()
+    };
+    // Because the second concurrent request saw used_at IS NOT NULL inside BEGIN IMMEDIATE,
+    // the access token from the winning request MUST already be revoked.
+    assert_eq!(
+        h.client
+            .post(h.url("/mcp"))
+            .bearer_auth(&raced_access)
+            .json(&json!({"jsonrpc":"2.0","id":1,"method":"ping"}))
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::UNAUTHORIZED
+    );
+
+    // 4. Refresh token reuse detection revokes the rotated successor grant family.
+    let code_rot = mint_code().await;
+    let tok_a: Value = exchange_once(code_rot).await.json().await.unwrap();
+    let refresh_a = tok_a["refresh_token"].as_str().unwrap().to_string();
+
+    let tok_b: Value = h
+        .client
+        .post(h.url("/oauth/token"))
+        .basic_auth(&client_id, Some(&client_secret))
+        .form(&[
+            ("grant_type", "refresh_token"),
+            ("refresh_token", refresh_a.as_str()),
+        ])
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let access_b = tok_b["access_token"].as_str().unwrap().to_string();
+    let refresh_b = tok_b["refresh_token"].as_str().unwrap().to_string();
+
+    // Replay the already-rotated refresh_a -> rejected AND revokes access_b & refresh_b.
+    let reuse_r = h
+        .client
+        .post(h.url("/oauth/token"))
+        .basic_auth(&client_id, Some(&client_secret))
+        .form(&[
+            ("grant_type", "refresh_token"),
+            ("refresh_token", refresh_a.as_str()),
+        ])
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(reuse_r.status(), StatusCode::BAD_REQUEST);
+    assert_eq!(
+        h.client
+            .post(h.url("/mcp"))
+            .bearer_auth(&access_b)
+            .json(&json!({"jsonrpc":"2.0","id":1,"method":"ping"}))
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::UNAUTHORIZED
+    );
+    assert_eq!(
+        h.client
+            .post(h.url("/oauth/token"))
+            .basic_auth(&client_id, Some(&client_secret))
+            .form(&[
+                ("grant_type", "refresh_token"),
+                ("refresh_token", refresh_b.as_str()),
+            ])
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::BAD_REQUEST
+    );
+
+    // 5. Issue a fresh token and verify Origin validation, insufficient_scope, and /oauth/revoke auth.
+    let code_live = mint_code().await;
+    let tok_live: Value = exchange_once(code_live).await.json().await.unwrap();
+    let access_live = tok_live["access_token"].as_str().unwrap().to_string();
+
+    // Disallowed Origins are rejected 403 across POST, GET, DELETE, OPTIONS without ACAO.
+    for bad_origin in [
+        "https://evil.example",
+        "null",
+        "https://claude.ai.evil.example",
+        "http://claude.ai",
+    ] {
+        let pr = h
+            .client
+            .post(h.url("/mcp"))
+            .header("origin", bad_origin)
+            .bearer_auth(&access_live)
+            .json(&json!({"jsonrpc":"2.0","id":1,"method":"ping"}))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(
+            pr.status(),
+            StatusCode::FORBIDDEN,
+            "POST must reject {bad_origin}"
+        );
+        assert!(pr.headers().get("access-control-allow-origin").is_none());
+
+        let gr = h
+            .client
+            .get(h.url("/mcp"))
+            .header("origin", bad_origin)
+            .bearer_auth(&access_live)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(
+            gr.status(),
+            StatusCode::FORBIDDEN,
+            "GET must reject {bad_origin}"
+        );
+
+        let dr = h
+            .client
+            .delete(h.url("/mcp"))
+            .header("origin", bad_origin)
+            .bearer_auth(&access_live)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(
+            dr.status(),
+            StatusCode::FORBIDDEN,
+            "DELETE must reject {bad_origin}"
+        );
+    }
+
+    // Allowed Origins (Claude web & localhost MCP Inspector) succeed and echo exact Origin.
+    let claude_ok = h
+        .client
+        .post(h.url("/mcp"))
+        .header("origin", "https://claude.ai")
+        .bearer_auth(&access_live)
+        .json(&json!({"jsonrpc":"2.0","id":1,"method":"ping"}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(claude_ok.status(), StatusCode::OK);
+    assert_eq!(
+        claude_ok
+            .headers()
+            .get("access-control-allow-origin")
+            .unwrap(),
+        "https://claude.ai"
+    );
+
+    let inspector_ok = h
+        .client
+        .post(h.url("/mcp"))
+        .header("origin", "http://localhost:6274")
+        .bearer_auth(&access_live)
+        .json(&json!({"jsonrpc":"2.0","id":1,"method":"ping"}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(inspector_ok.status(), StatusCode::OK);
+
+    // Confidential client revocation MUST require client authentication even if client_id is omitted.
+    let unauth_revoke = h
+        .client
+        .post(h.url("/oauth/revoke"))
+        .form(&[("token", access_live.as_str())])
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(unauth_revoke.status(), StatusCode::UNAUTHORIZED);
+    // Token is still active!
+    assert_eq!(
+        h.client
+            .post(h.url("/mcp"))
+            .bearer_auth(&access_live)
+            .json(&json!({"jsonrpc":"2.0","id":1,"method":"ping"}))
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::OK
+    );
+
+    // Token missing `mcp:tools` scope is rejected 403 insufficient_scope.
+    {
+        let conn = rusqlite::Connection::open(&h.db_path).unwrap();
+        conn.execute(
+            "UPDATE oauth_tokens SET scopes = '[\"other:read\"]' WHERE revoked_at IS NULL",
+            [],
+        )
+        .unwrap();
+    }
+    let bad_scope = h
+        .client
+        .post(h.url("/mcp"))
+        .bearer_auth(&access_live)
+        .json(&json!({"jsonrpc":"2.0","id":1,"method":"ping"}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(bad_scope.status(), StatusCode::FORBIDDEN);
+    assert!(bad_scope
+        .headers()
+        .get("www-authenticate")
+        .unwrap()
+        .to_str()
+        .unwrap()
+        .contains("insufficient_scope"));
+
+    // Restore scope and verify authenticated confidential client revocation works.
+    {
+        let conn = rusqlite::Connection::open(&h.db_path).unwrap();
+        conn.execute(
+            "UPDATE oauth_tokens SET scopes = '[\"mcp:tools\"]' WHERE revoked_at IS NULL",
+            [],
+        )
+        .unwrap();
+    }
+    let auth_revoke = h
+        .client
+        .post(h.url("/oauth/revoke"))
+        .basic_auth(&client_id, Some(&client_secret))
+        .form(&[("token", access_live.as_str())])
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(auth_revoke.status(), StatusCode::OK);
+    assert_eq!(
+        h.client
+            .post(h.url("/mcp"))
+            .bearer_auth(&access_live)
+            .json(&json!({"jsonrpc":"2.0","id":1,"method":"ping"}))
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::UNAUTHORIZED
+    );
+
+    // 6. Path-inserted discovery aliases, standard MCP optional methods, protocol header,
+    //    and periodic OAuth cleanup pruning only stale rows.
+    for path in [
+        "/.well-known/oauth-authorization-server/mcp",
+        "/.well-known/openid-configuration/mcp",
+    ] {
+        let r = h.client.get(h.url(path)).send().await.unwrap();
+        assert_eq!(r.status(), StatusCode::OK, "discovery alias {path} failed");
+        let v: Value = r.json().await.unwrap();
+        assert_eq!(v["token_endpoint"], h.url("/oauth/token"));
+    }
+
+    let fresh_code = mint_code().await;
+    let fresh_tok: Value = exchange_once(fresh_code).await.json().await.unwrap();
+    let fresh_access = fresh_tok["access_token"].as_str().unwrap().to_string();
+
+    for (method, field) in [
+        ("resources/list", "resources"),
+        ("resources/templates/list", "resourceTemplates"),
+        ("prompts/list", "prompts"),
+    ] {
+        let r = h
+            .client
+            .post(h.url("/mcp"))
+            .header("mcp-protocol-version", "2025-06-18")
+            .bearer_auth(&fresh_access)
+            .json(&json!({"jsonrpc":"2.0","id":11,"method":method}))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r.status(), StatusCode::OK);
+        assert_eq!(
+            r.headers().get("mcp-protocol-version").unwrap(),
+            "2025-06-18"
+        );
+        let v: Value = r.json().await.unwrap();
+        assert!(v["result"][field].as_array().unwrap().is_empty());
+    }
+
+    // Backdate one revoked token & expired auth code and confirm cleanup prunes them
+    // while keeping the active fresh_access token valid.
+    {
+        let conn = rusqlite::Connection::open(&h.db_path).unwrap();
+        conn.execute(
+            "UPDATE oauth_auth_codes SET expires_at = '2020-01-01T00:00:00.000Z'",
+            [],
+        )
+        .unwrap();
+        conn.execute(
+            "UPDATE oauth_tokens SET revoked_at = '2020-01-01T00:00:00.000Z' WHERE revoked_at IS NOT NULL",
+            [],
+        )
+        .unwrap();
+        let store = bot_hub::store::sqlite::SqliteStore::open(&h.db_path).unwrap();
+        let removed = bot_hub::store::Store::cleanup_expired_oauth(
+            &store,
+            "2025-01-01T00:00:00.000Z",
+            "2025-01-01T00:00:00.000Z",
+            "2025-01-01T00:00:00.000Z",
+        )
+        .await
+        .unwrap();
+        assert!(removed >= 2, "expected stale OAuth rows to be pruned");
+    }
+    assert_eq!(
+        h.client
+            .post(h.url("/mcp"))
+            .bearer_auth(&fresh_access)
+            .json(&json!({"jsonrpc":"2.0","id":12,"method":"ping"}))
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::OK
+    );
+}

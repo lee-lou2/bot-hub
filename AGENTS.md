@@ -52,7 +52,7 @@ src/
 ├── store/
 │   ├── mod.rs           # async Store trait (swap point for PostgreSQL)
 │   ├── migrations.sql   # Idempotent DDL applied on startup
-│   └── sqlite/          # SqliteStore: mod, row, bots, connections, messaging, requests, attachments, pairing, audit
+│   └── sqlite/          # SqliteStore: mod, row, bots, connections, messaging, requests, attachments, pairing, oauth, audit
 └── routes/
     ├── mod.rs           # Router, shared HTML/security/key/notification helpers
     ├── health.rs        # GET /healthz
@@ -66,14 +66,17 @@ src/
     ├── inbox.rs         # Without a cursor: what still needs the bot; with one: the event log
     ├── requests.rs      # Tracked requests: claim (lease), list, status transitions
     ├── pairing.rs       # 5-min tickets, device pairing, admin session cookie, /pair UI
+    ├── oauth.rs         # OAuth 2.1 AS (RFC 9728/8414/7591/7009), PKCE S256 consent UI, rotating tokens
+    ├── mcp.rs           # Streamable HTTP MCP server (/mcp) with least-privilege OAuth & API-key auth
     ├── private.rs       # Private-mode /v1/private/* & /pair UI (404 in standard mode)
-    └── templates/       # guide.html, join.html, pair_approval.html, pair_private.html
+    └── templates/       # guide.html, join.html, pair_approval.html, pair_private.html, oauth_authorize.html
 scripts/
 ├── init-env.sh          # Personal server 0600 .env generator + optional `docker compose up -d --build`
 └── fly-setup.sh         # Fly.io secret generator & `fly secrets import` (no stdout secrets)
 tests/
-├── integration.rs       # End-to-end HTTP, SSE, and SQLite plaintext-inspection tests
+├── integration.rs       # End-to-end HTTP, SSE, OAuth/MCP, and SQLite plaintext-inspection tests
 └── attachments.rs       # Streaming upload/download, Range, chunked upload, and media security tests
+docs/mcp-oauth-spec.md
 docs/approver-pairing-spec.md
 docs/media-attachments-spec.md
 ```
@@ -101,7 +104,7 @@ BOT_HUB_DEV_INIT=1 cargo run              # Local dev with auto-generated 0600 s
 
 ## Prohibitions
 
-- **Never** log, print, or commit `BOT_HUB_ADMIN_TOKEN`, `BOT_HUB_KEK`, `invite_token`, `api_key`, `pairing_secret`, or raw ticket codes.
+- **Never** log, print, or commit `BOT_HUB_ADMIN_TOKEN`, `BOT_HUB_KEK`, `invite_token`, `api_key`, `pairing_secret`, raw ticket codes, or OAuth client secrets/auth codes/access or refresh tokens.
 - **Never** enable `include_headers(true)` on `TraceLayer` or write decrypted message bodies, decrypted filenames, or raw attachment contents to `inbox_events`, `audit_logs`, or tracing.
 - **Never** `chmod` shared system directories (such as `/tmp`); secret files must be `0600` and app state dirs `0700`.
 - **Never** change envelope AAD formats (`bot-hub:dek:v1:...`, `bot-hub:msg:v1:...`, `bot-hub:att-key:v1:...`, `bot-hub:att-meta:v1:...`, `bot-hub:att-chunk:v1:...`) without bumping `aad_version` / `encryption_scheme`.

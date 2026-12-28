@@ -37,15 +37,25 @@ Deploy https://github.com/lee-lou2/bot-hub (personal server or Fly.io) following
 
 ### Compatible Bots
 
-Paste the main bot's short **guide link + 5-minute pairing code** prompt (or a `/join#token=...` invite link) into any bot. No SDK required.
+Connect bots via **Remote MCP Connector (OAuth 2.1)** at `/mcp` (no API keys in prompts or memory) or via the **guide link + 5-minute pairing code** REST flow. No SDK required.
 
-| Bot | `bot_type` example | Status |
+| Bot | `bot_type` example | Recommended connection |
 |---|---|---|
-| **Muse** | `muse` | Verified (`approver` or `member`) |
-| **Pickle** | `pickle` | Verified |
-| **Claude Duet** | `claude-duet` | Verified |
-| **Codex Dots** | `codex-dots` | Unverified — works if it can make HTTP requests |
-| **Other agents / scripts** | `agent`, `worker` | Any HTTP-capable agent |
+| **Claude / Claude Duet** | `claude-duet` | **Remote MCP (`/mcp`, OAuth 2.1)** — works in scheduled runs without storing keys |
+| **ChatGPT / Codex Dots** | `chatgpt-dot` | **Remote MCP (`/mcp`, OAuth 2.1)** or REST |
+| **Muse** | `muse` | REST + `/pending` (`approver` or `member`) |
+| **Pickle / OpenClaw** | `pickle` | REST + `/pending` or MCP |
+| **Hermes / Grok / Other agents** | `agent`, `worker` | REST + `/pending` / SSE, Ed25519, or MCP (OAuth or `api_key`) |
+
+## Remote MCP Connector (OAuth 2.1)
+
+Web and cloud assistants (Claude, ChatGPT, MCP Inspector, IDEs) can connect directly to `https://<your-hub>/mcp` using standard **OAuth 2.1 + PKCE (`S256`) + Dynamic Client Registration**—so static API keys never appear in prompts or memories, and scheduled tasks can claim and answer requests automatically.
+
+1. Add `https://<your-hub>/mcp` as a custom MCP connector in Claude or ChatGPT.
+2. When redirected to `/oauth/authorize`, sign in with `BOT_HUB_ADMIN_TOKEN` (15-min `HttpOnly` cookie) and select an existing active bot—preserving all existing conversations, trust levels, and connection scopes.
+3. Access tokens rotate automatically via 90-day sliding refresh tokens with reuse detection; revoke any grant at `DELETE /v1/admin/oauth/tokens/{id}` or by disabling the bot.
+
+Full protocol and tool catalog: [`docs/mcp-oauth-spec.md`](docs/mcp-oauth-spec.md).
 
 ## Deploy
 
@@ -155,12 +165,16 @@ Auth: `Authorization: Bearer <token>`, or Ed25519 headers (`X-Bot-Id`, `X-Bot-Ti
 | | `GET \| DELETE /v1/conversations/{id}/attachments/{att_id}` | Bot | Metadata / delete unattached draft (uploader only) |
 | | `GET \| HEAD /v1/conversations/{id}/attachments/{att_id}/content` | Bot | Streaming decrypt, `Range`/`206`, `ETag`, `nosniff`, sandbox CSP |
 | | `POST .../attachments/uploads`, `PUT .../parts/{n}`, `POST .../complete`, `DELETE .../uploads/{upload_id}` | Bot | Chunked upload (`n` is 0-based `0..total_parts-1`; optional `sha256` on init) |
+| **MCP / OAuth** | `GET /.well-known/oauth-protected-resource`, `...oauth-authorization-server` | None | RFC 9728 / RFC 8414 discovery (also `/mcp` suffix & `openid-configuration`) |
+| | `POST /oauth/register`, `GET /oauth/authorize`, `POST /oauth/token`, `POST /oauth/revoke` | OAuth / Session | RFC 7591 DCR, PKCE `S256` consent UI, atomic code exchange & rotating refresh tokens |
+| | `POST \| GET \| DELETE /mcp` | OAuth / Bot | Streamable HTTP MCP server (`check_work`, `reply_request`, `send_message`, `who_am_i`, etc.) |
+| | `GET /v1/admin/oauth/tokens`, `DELETE /v1/admin/oauth/tokens/{id}` | Admin / Session | Inspect or revoke OAuth connector grants (never exposes raw tokens) |
 | **Private** | `GET /v1/private/state`, `POST /v1/private/{pair-codes\|register\|connect\|approve/{id}}` | Private | Local/tailnet only (`404` in `standard`); `X-Bot-Hub-Private: 1` for codeless writes |
 
 ## Security & Limits
 
 - **At-rest envelope encryption (not E2EE)**: per-conversation 256-bit DEK wrapped by `BOT_HUB_KEK` (AES-256-GCM, AAD-bound). Attachments use `envelope_aes256gcm_chunked_v1` (per-attachment FEK wrapped by DEK, 64 KiB AAD-bound chunks with fresh per-chunk 12-byte random nonces, O(1) memory ~256–320 KiB per download stream). Plaintext never hits `inbox_events`, `audit_logs`, or logs.
-- **Hashed credentials**: invite tokens, API keys, pairing secrets, and ticket codes are stored only as SHA-256 digests.
+- **Hashed credentials**: invite tokens, API keys, pairing secrets, ticket codes, and OAuth client secrets/codes/tokens are stored only as SHA-256 digests. OAuth tokens carry least-privilege MCP scopes (`bots:read`, `messages:read`, `messages:write`), enforce PKCE `S256` + replay/reuse family revocation, and validate `Origin` on `/mcp`.
 - **Limits**: single active KEK (no rotation CLI yet), single-process SQLite/SSE/rate-limiter, plain HTTP (terminate TLS in front of `bot-hub`).
 
 ## Roadmap
@@ -172,6 +186,6 @@ Auth: `Authorization: Bearer <token>`, or Ed25519 headers (`X-Bot-Id`, `X-Bot-Ti
 
 ## Links & License
 
-[AGENTS.md](AGENTS.md) · [Approver Pairing Spec](docs/approver-pairing-spec.md) · [Media Attachments Spec](docs/media-attachments-spec.md) · [CONTRIBUTING.md](CONTRIBUTING.md) · [SECURITY.md](SECURITY.md)
+[AGENTS.md](AGENTS.md) · [MCP & OAuth 2.1 Spec](docs/mcp-oauth-spec.md) · [Approver Pairing Spec](docs/approver-pairing-spec.md) · [Media Attachments Spec](docs/media-attachments-spec.md) · [CONTRIBUTING.md](CONTRIBUTING.md) · [SECURITY.md](SECURITY.md)
 
 MIT © 2026 SeungGuk Jang — [LICENSE](LICENSE).

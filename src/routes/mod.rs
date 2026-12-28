@@ -6,7 +6,9 @@ pub mod conversations;
 pub mod guide;
 pub mod health;
 pub mod inbox;
+pub mod mcp;
 pub mod messages;
+pub mod oauth;
 pub mod pairing;
 pub mod private;
 pub mod requests;
@@ -55,6 +57,12 @@ pub fn build_router(state: AppState) -> Router {
             post(connections::force_approve_connection),
         )
         .route("/admin/audit", get(admin::list_audit))
+        .route("/oauth/bots", get(oauth::list_oauth_bots))
+        .route("/admin/oauth/tokens", get(oauth::list_oauth_tokens))
+        .route(
+            "/admin/oauth/tokens/{id}",
+            delete(oauth::delete_oauth_token),
+        )
         .route("/bots/register", post(bots::register_bot))
         .route("/bots/me", get(bots::get_me).patch(bots::update_me))
         .route("/bots/{bot_id}/pending", get(bots::get_pending))
@@ -171,6 +179,51 @@ pub fn build_router(state: AppState) -> Router {
         .route("/guide", get(guide::guide))
         .route("/llms.txt", get(guide::llms_txt))
         .route("/.well-known/bot-hub.json", get(guide::discovery))
+        .route(
+            "/.well-known/oauth-protected-resource",
+            get(oauth::protected_resource_metadata).options(oauth::cors_preflight),
+        )
+        .route(
+            "/.well-known/oauth-protected-resource/mcp",
+            get(oauth::protected_resource_metadata).options(oauth::cors_preflight),
+        )
+        .route(
+            "/.well-known/oauth-authorization-server",
+            get(oauth::authorization_server_metadata).options(oauth::cors_preflight),
+        )
+        .route(
+            "/.well-known/oauth-authorization-server/mcp",
+            get(oauth::authorization_server_metadata).options(oauth::cors_preflight),
+        )
+        .route(
+            "/.well-known/openid-configuration",
+            get(oauth::authorization_server_metadata).options(oauth::cors_preflight),
+        )
+        .route(
+            "/.well-known/openid-configuration/mcp",
+            get(oauth::authorization_server_metadata).options(oauth::cors_preflight),
+        )
+        .route(
+            "/oauth/register",
+            post(oauth::register_client).options(oauth::cors_preflight),
+        )
+        .route("/oauth/authorize", get(oauth::authorize_get))
+        .route("/oauth/authorize/decision", post(oauth::authorize_decision))
+        .route(
+            "/oauth/token",
+            post(oauth::token_exchange).options(oauth::cors_preflight),
+        )
+        .route(
+            "/oauth/revoke",
+            post(oauth::revoke_token).options(oauth::cors_preflight),
+        )
+        .route(
+            "/mcp",
+            post(mcp::mcp_post)
+                .get(mcp::mcp_get)
+                .delete(mcp::mcp_delete)
+                .options(mcp::mcp_options),
+        )
         .route("/join", get(guide::join_page))
         .route("/pair", get(pairing::pair_dispatch))
         .route("/pair/{code}", get(pairing::approval_page_with_code))
@@ -268,13 +321,14 @@ async fn normalize_error_response(
     let resp = next.run(req).await;
     let status = resp.status();
     if status.is_client_error() || status.is_server_error() {
-        let is_json = resp
+        let content_type = resp
             .headers()
             .get(header::CONTENT_TYPE)
             .and_then(|v| v.to_str().ok())
-            .map(|ct| ct.starts_with("application/json"))
-            .unwrap_or(false);
-        if !is_json {
+            .unwrap_or("");
+        let keep_as_is =
+            content_type.starts_with("application/json") || content_type.starts_with("text/html");
+        if !keep_as_is {
             let (code, message) = match status {
                 StatusCode::PAYLOAD_TOO_LARGE => (
                     "payload_too_large",

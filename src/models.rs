@@ -662,6 +662,62 @@ pub struct NewAuditLog {
     pub detail: Option<serde_json::Value>,
 }
 
+#[derive(Debug, Clone, Serialize)]
+pub struct OAuthClientRecord {
+    pub client_id: String,
+    #[serde(skip_serializing)]
+    pub client_secret_hash: Option<String>,
+    pub client_name: String,
+    pub redirect_uris: Vec<String>,
+    pub grant_types: Vec<String>,
+    pub response_types: Vec<String>,
+    pub token_endpoint_auth_method: String,
+    pub created_at: String,
+}
+
+#[derive(Debug, Clone)]
+pub struct OAuthAuthCodeRecord {
+    pub code_hash: String,
+    pub client_id: String,
+    pub bot_id: String,
+    pub redirect_uri: String,
+    pub code_challenge: String,
+    pub scopes: Vec<String>,
+    pub resource: Option<String>,
+    pub expires_at: String,
+    pub used_at: Option<String>,
+    pub created_at: String,
+}
+
+#[derive(Debug, Clone)]
+pub struct AuthenticatedOAuthToken {
+    pub token_id: String,
+    pub client_id: String,
+    pub bot: BotRecord,
+    pub scopes: Vec<String>,
+    pub resource: Option<String>,
+    pub access_expires_at: String,
+    pub refresh_expires_at: String,
+    pub revoked_at: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct OAuthGrantSummary {
+    pub id: String,
+    pub client_id: String,
+    pub client_name: String,
+    pub bot_id: String,
+    pub bot_name: String,
+    pub bot_type: String,
+    pub scopes: Vec<String>,
+    pub resource: Option<String>,
+    pub access_expires_at: String,
+    pub refresh_expires_at: String,
+    pub revoked_at: Option<String>,
+    pub last_used_at: Option<String>,
+    pub created_at: String,
+}
+
 pub fn now_rfc3339() -> String {
     chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis, true)
 }
